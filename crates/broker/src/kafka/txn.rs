@@ -311,17 +311,55 @@ impl Kafka {
                 return frame_of(header.request_api_version, header.correlation_id, &response);
             }
         };
-        let applied = self
-            .node
-            .apply(Command::EndTransaction {
-                transactional_id: id.clone(),
-                producer_id: request.producer_id.0,
-                producer_epoch: request.producer_epoch,
-                committed: request.committed,
-                now_ms: now_ms(),
-                ends,
+        // A commit records when it committed, as the clock's `latest` now,
+        // once every metadata member applies span stamps (ADR 0018, phase
+        // 3). A cut then aborts a transaction that committed after it.
+        let stamp = super::commit_stamp().filter(|_| request.committed);
+        let stamps: Vec<camus_metadata::SpanStamp> = stamp
+            .map(|stamp| {
+                ends.iter()
+                    .map(|span| camus_metadata::SpanStamp {
+                        topic: span.topic.clone(),
+                        partition: span.partition,
+                        start: span.start,
+                        producer_id: Some(span.producer_id.unwrap_or(request.producer_id.0)),
+                        stamp,
+                    })
+                    .collect()
             })
-            .await;
+            .unwrap_or_default();
+        // A commit to a `mirror.commit.wait` topic is acked, like a produce
+        // there, once the clock is past its stamp.
+        let wait = stamp.filter(|_| {
+            ends.iter().any(|span| {
+                self.topic(&span.topic)
+                    .is_some_and(|topic| super::commits_wait(&topic))
+            })
+        });
+        let end = Command::EndTransaction {
+            transactional_id: id.clone(),
+            producer_id: request.producer_id.0,
+            producer_epoch: request.producer_epoch,
+            committed: request.committed,
+            now_ms: now_ms(),
+            ends,
+        };
+        let applied = if stamps.is_empty() {
+            self.node.apply(end).await
+        } else {
+            // After the commit in one entry, so the spans exist; a commit
+            // that is refused stamps nothing.
+            self.node
+                .apply(Command::Batch(vec![end, Command::StampSpans { stamps }]))
+                .await
+                .map(|mut both| {
+                    if both.each.is_empty() {
+                        both
+                    } else {
+                        both.each.swap_remove(0)
+                    }
+                })
+        };
         let code = match applied {
             Ok(result) => result.error_code,
             Err(_) => NOT_COORDINATOR,
@@ -343,6 +381,14 @@ impl Kafka {
             };
         } else {
             response.error_code = code;
+        }
+        // After the spans close, so a wait that times out leaves the
+        // committed transaction tidy; a retry finds it ended.
+        if let Some(stamp) = wait.filter(|_| code == 0 && response.error_code == 0) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            if let Err(timed_out) = super::commit_wait(stamp, deadline).await {
+                response.error_code = timed_out;
+            }
         }
         frame_of(header.request_api_version, header.correlation_id, &response)
     }

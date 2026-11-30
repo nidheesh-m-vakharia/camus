@@ -183,6 +183,7 @@ pub fn create_partitions(
                 txn_aborted: Vec::new(),
                 epochs: Vec::new(),
                 shard: placer.next(),
+                commit_stamps: Vec::new(),
             };
             put.push((
                 catalog::partition_storage_key(&stored.id, partition),

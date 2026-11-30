@@ -531,6 +531,7 @@ pub async fn plan_cut(
     dest: &Bucket,
     at: i64,
     split_transactions: bool,
+    at_stamp: bool,
 ) -> anyhow::Result<Result<Vec<camus_metadata::mirror::MirrorCut>, String>> {
     let mut mirrors = Vec::new();
     for (_, raw) in node.scan_local("topic/")? {
@@ -573,21 +574,24 @@ pub async fn plan_cut(
         }
     }
     if !split_transactions {
-        if let Some(why) = split_transaction(node, &cuts)? {
+        if let Some(why) = split_transaction(node, &cuts, at_stamp)? {
             return Ok(Err(why));
         }
     }
     Ok(Ok(cuts))
 }
 
-/// Why the cut may split a transaction, if it may. Camus keeps no commit
-/// time, so a transaction whose batches fall on both sides of the cut
-/// cannot be told apart from two transactions of one producer. A producer
-/// with a committed span the cut drops in one partition and one it keeps in
-/// another may lose half a transaction; the caller can accept that.
+/// Why the cut may split a transaction, if it may. A producer with a
+/// committed span the cut drops in one partition and one it keeps in
+/// another may lose half a transaction; the caller can accept that. A kept
+/// span with a commit stamp does not count while cuts apply at a stamp:
+/// one committed after the cut is aborted there too. Without a stamp, a
+/// transaction on both sides of the cut cannot be told apart from two
+/// transactions of one producer.
 fn split_transaction(
     node: &camus_metadata::MetadataNode,
     cuts: &[camus_metadata::mirror::MirrorCut],
+    stamped: bool,
 ) -> anyhow::Result<Option<String>> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut kept: BTreeMap<i64, BTreeSet<(&str, i32)>> = BTreeMap::new();
@@ -601,10 +605,12 @@ fn split_transaction(
             .ok_or_else(|| anyhow::anyhow!("{} has no partition {}", cut.topic, cut.partition))?;
         let state = camus_metadata::parse_partition(&raw).map_err(|err| anyhow::anyhow!(err))?;
         for span in &state.txn_committed {
-            let side = if span.end <= cut.end {
-                &mut kept
-            } else {
+            let side = if span.end > cut.end {
                 &mut dropped
+            } else if stamped && state.commit_stamp(span).is_some() {
+                continue;
+            } else {
+                &mut kept
             };
             side.entry(span.producer_id.unwrap_or(-1))
                 .or_default()
@@ -1251,13 +1257,29 @@ async fn copy_window(
     let first = runs.first().map_or(start, |run| run.start);
     let last = runs.last().map_or(start, |run| run.end);
     let over = |span: &&camus_metadata::Span| span.start < last && span.end > first;
+    let committed: Vec<camus_metadata::Span> = from_source
+        .txn_committed
+        .iter()
+        .filter(over)
+        .cloned()
+        .collect();
+    let stamping = crate::kafka::SPAN_STAMPS.load(std::sync::atomic::Ordering::Acquire);
+    let stamps = committed
+        .iter()
+        .filter(|_| stamping)
+        .filter_map(|span| {
+            Some(camus_metadata::SpanStamp {
+                topic: topic.name.clone(),
+                partition,
+                start: span.start,
+                producer_id: span.producer_id,
+                stamp: from_source.commit_stamp(span)?,
+            })
+        })
+        .collect();
     let spans = Spans {
-        committed: from_source
-            .txn_committed
-            .iter()
-            .filter(over)
-            .cloned()
-            .collect(),
+        stamps,
+        committed,
         aborted: from_source
             .txn_aborted
             .iter()
@@ -1278,6 +1300,9 @@ async fn copy_window(
 struct Spans {
     committed: Vec<camus_metadata::Span>,
     aborted: Vec<camus_metadata::Span>,
+    /// The source's commit stamps of `committed`, for the mirror, while
+    /// every member here applies them.
+    stamps: Vec<camus_metadata::SpanStamp>,
 }
 
 /// Put `runs` of `window` into a new object and commit them with `spans`.
@@ -1383,20 +1408,29 @@ async fn publish(
         committed: spans.committed.iter().map(Into::into).collect(),
         aborted: spans.aborted.iter().map(Into::into).collect(),
     };
-    // The stamps ride after the publish in one entry, so its extents exist
-    // and a publish that loses its race stamps nothing.
-    let published = if stamps.is_empty() {
+    // The stamps ride after the publish in one entry, so its extents and
+    // spans exist and a publish that loses its race stamps nothing.
+    let mut commands = vec![copy];
+    if !stamps.is_empty() {
+        commands.push(camus_metadata::Command::StampExtents { stamps });
+    }
+    if !spans.stamps.is_empty() {
+        commands.push(camus_metadata::Command::StampSpans {
+            stamps: spans.stamps,
+        });
+    }
+    let published = if commands.len() == 1 {
+        let Some(copy) = commands.pop() else {
+            anyhow::bail!("no publish to apply");
+        };
         node.apply(copy).await?
     } else {
-        let mut both = node
-            .apply(camus_metadata::Command::Batch(vec![
-                copy,
-                camus_metadata::Command::StampExtents { stamps },
-            ]))
+        let mut each = node
+            .apply(camus_metadata::Command::Batch(commands))
             .await?
             .each;
-        anyhow::ensure!(!both.is_empty(), "a batched publish gave no result");
-        both.swap_remove(0)
+        anyhow::ensure!(!each.is_empty(), "a batched publish gave no result");
+        each.swap_remove(0)
     };
     match published.error_code {
         0 => {

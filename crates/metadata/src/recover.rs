@@ -432,6 +432,7 @@ mod tests {
             txn_aborted: Vec::new(),
             epochs: Vec::new(),
             shard: 0,
+            commit_stamps: Vec::new(),
         };
         vec![
             (
