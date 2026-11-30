@@ -651,7 +651,11 @@ fn apply_command(
             Command::PromoteMirror { topic } => mirror::promote(&read, &topic),
             Command::SyncMirrorOffsets { .. } => unreachable!("handled above"),
             Command::StampExtents { stamps } => catalog::stamp_extents(&read, &stamps),
-            Command::CutMirrors { cuts, all } => mirror::cut(&read, &scan, &cuts, all),
+            Command::CutMirrors { cuts, all } => mirror::cut(&read, &scan, &cuts, all, None),
+            Command::StampSpans { stamps } => catalog::stamp_spans(&read, &stamps),
+            Command::CutMirrorsAt { cuts, all, at } => {
+                mirror::cut(&read, &scan, &cuts, all, Some(at))
+            }
             Command::SetMirrorGroups { alias, groups } => {
                 mirror::set_groups(&read, &alias, &groups)
             }

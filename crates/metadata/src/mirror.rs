@@ -474,6 +474,7 @@ pub fn cut(
     scan: catalog::Scan,
     cuts: &[MirrorCut],
     all: bool,
+    at: Option<i64>,
 ) -> Result<Outcome, String> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut put: BTreeMap<String, String> = BTreeMap::new();
@@ -619,13 +620,28 @@ pub fn cut(
             }
         }
         let mut aborted: Vec<catalog::Span> = Vec::new();
+        let stamps: BTreeMap<(i64, Option<i64>), i64> = state
+            .commit_stamps
+            .iter()
+            .map(|stamp| ((stamp.start, stamp.producer_id), stamp.stamp))
+            .collect();
         for span in std::mem::take(&mut state.txn_committed) {
-            if span.end <= end {
+            // Committed after the cut, by its stamp: not committed by it.
+            let late = at.is_some_and(|at| {
+                stamps
+                    .get(&(span.start, span.producer_id))
+                    .is_some_and(|stamp| *stamp > at)
+            });
+            if span.end <= end && !late {
                 state.txn_committed.push(span);
             } else if span.start < end {
-                aborted.push(catalog::Span { end, ..span });
+                aborted.push(catalog::Span {
+                    end: span.end.min(end),
+                    ..span
+                });
             }
         }
+        catalog::prune_commit_stamps(&mut state);
         for span in std::mem::take(&mut state.txn_aborted) {
             if span.end <= end {
                 aborted.push(span);
@@ -985,6 +1001,14 @@ mod tests {
     }
 
     fn cut_all(map: &mut HashMap<String, String>, cuts: &[MirrorCut]) -> Result<i16, String> {
+        cut_at(map, cuts, None)
+    }
+
+    fn cut_at(
+        map: &mut HashMap<String, String>,
+        cuts: &[MirrorCut],
+        at: Option<i64>,
+    ) -> Result<i16, String> {
         let snapshot = map.clone();
         let get = |key: &str| Ok(snapshot.get(key).cloned());
         let scan = |from: &str, to: &str, limit: usize| {
@@ -997,7 +1021,7 @@ mod tests {
             rows.truncate(limit);
             Ok(rows)
         };
-        let outcome = cut(&get, &scan, cuts, true)?;
+        let outcome = cut(&get, &scan, cuts, true, at)?;
         apply(map, outcome)
     }
 
@@ -1145,6 +1169,62 @@ mod tests {
         );
         // Promoted, so a second cut is refused.
         assert_eq!(cut_all(&mut map, &cuts)?, INVALID_REQUEST);
+        Ok(())
+    }
+
+    #[test]
+    fn a_transaction_committed_after_the_cut_is_aborted_in_every_partition() -> TestResult {
+        let mut map = HashMap::new();
+        assert_eq!(add(&mut map, &link("us-east", "logs"))?, 0);
+        assert_eq!(mirror(&mut map, "events", "us-east")?, 0);
+        assert_eq!(publish_copied(&mut map, &[part("events", 0, 10)])?, 0);
+        let span = |start, end, producer| catalog::Span {
+            start,
+            end,
+            producer_id: Some(producer),
+        };
+        // Producer 7 committed at 100, before the cut; producer 8 at 300,
+        // after it, though its batches are all below the cut's offset.
+        let mut state = partition(&map, "events")?;
+        state.txn_committed = vec![span(0, 2, 7), span(4, 6, 8), span(8, 9, 9)];
+        state.commit_stamps = vec![
+            catalog::CommitStamp {
+                start: 0,
+                producer_id: Some(7),
+                stamp: 100,
+            },
+            catalog::CommitStamp {
+                start: 4,
+                producer_id: Some(8),
+                stamp: 300,
+            },
+        ];
+        map.insert(
+            catalog::partition_storage_key("events-id", 0),
+            serde_json::to_string(&state)?,
+        );
+        let cuts: Vec<MirrorCut> = (0..3)
+            .map(|partition| MirrorCut {
+                topic: "events".into(),
+                topic_id: "events-id".into(),
+                partition,
+                end: if partition == 0 { 10 } else { 0 },
+                shorten: None,
+            })
+            .collect();
+        assert_eq!(cut_at(&mut map, &cuts, Some(200))?, 0);
+        let state = partition(&map, "events")?;
+        assert_eq!(
+            state.txn_committed,
+            vec![span(0, 2, 7), span(8, 9, 9)],
+            "a span without a stamp stays as it was"
+        );
+        assert_eq!(state.txn_aborted, vec![span(4, 6, 8)]);
+        assert_eq!(
+            state.commit_stamps.len(),
+            1,
+            "the aborted span's stamp goes"
+        );
         Ok(())
     }
 

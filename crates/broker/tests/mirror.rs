@@ -1799,3 +1799,175 @@ fn a_cut_keeps_exactly_what_came_before_it_across_sources() -> TestResult {
     assert_eq!(produce_named(&dest_addr, "events", "here"), (0, 1));
     Ok(())
 }
+
+/// A committed transaction's commit stamp travels to the mirror, and a cut
+/// before the commit aborts it there, though its batch is below the cut
+/// (ADR 0018, phase 3).
+#[test]
+fn a_cut_aborts_a_transaction_committed_after_it() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("mirror commit stamp test; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    let pid = std::process::id();
+    let source_prefix = format!("commit-stamp-src-{pid}/");
+    let stamps = [
+        ("CAMUS_CLOCK_STAMPS", "true"),
+        ("CAMUS_FAILPOINT", "assumed-clock"),
+    ];
+    let source_dir = tempfile::tempdir()?;
+    let source = spawn_under(source_dir.path(), &source_prefix, &stamps);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while series(&source.http, "camus_stamped_objects")? == 0
+        || series(&source.http, "camus_wal_stamping_shards")? == 0
+        || support::read_key(&source.http, "capability/applies-span-stamps/1").is_none()
+    {
+        if std::time::Instant::now() > deadline {
+            return Err("the source never started stamping".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // Span stamps open a second after the key lands.
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    let source_addr = kafka_addr(&source);
+    let mut producer = txn::Producer::init(&source_addr)?;
+    assert_eq!(producer.send("t0")?, 0);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let cut = now_us()? + 2_000;
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    producer.end(true)?;
+    assert_eq!(produce(&source_addr, "after"), (0, 1));
+    support::wait_sealed(&source.http, 2);
+    let (_, stamped) = {
+        let (id, _) = next_offset(&source.http, support::TOPIC)?;
+        let raw = support::read_key(&source.http, &camus_metadata::partition_storage_key(&id, 0))
+            .ok_or("no source partition")?;
+        let state = camus_metadata::parse_partition(&raw)?;
+        (id, state.commit_stamps)
+    };
+    let commit = stamped.first().ok_or("the commit has no stamp")?.stamp;
+    assert!(commit > cut, "the commit came after the cut");
+
+    let dest_dir = tempfile::tempdir()?;
+    let dest = support::Node::with(
+        1,
+        dest_dir.path(),
+        Opts::default()
+            .env("CAMUS_S3_PREFIX", &format!("commit-stamp-dst-{pid}/"))
+            .env("CAMUS_CLOCK_STAMPS", "true")
+            .env("CAMUS_FAILPOINT", "assumed-clock")
+            .env("CAMUS_MIRROR_COPY_MS", "200")
+            .env("CAMUS_MIRROR_US_EAST_ACCESS_KEY", "camus")
+            .env("CAMUS_MIRROR_US_EAST_SECRET_KEY", "camus-dev-secret"),
+    );
+    support::init(std::slice::from_ref(&dest), &[1]);
+    support::wait_settled(&[&dest]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while series(&dest.http, "camus_stamped_objects")? == 0
+        || support::read_key(&dest.http, "capability/applies-span-stamps/1").is_none()
+    {
+        if std::time::Instant::now() > deadline {
+            return Err("the destination never took stamps".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    let client = reqwest::blocking::Client::new();
+    let link = MirrorLink {
+        alias: "us-east".into(),
+        endpoint: "http://127.0.0.1:9100".into(),
+        region: "us-east-1".into(),
+        bucket: "camus".into(),
+        prefix: source_prefix.clone(),
+        virtual_host: false,
+    };
+    until_ok(|| {
+        client
+            .post(format!("http://{}/admin/mirror/links", dest.http))
+            .json(&link)
+            .send()
+    })?;
+    until_ok(|| {
+        client
+            .post(format!("http://{}/admin/mirror/topics", dest.http))
+            .json(&serde_json::json!({ "alias": "us-east", "topic": support::TOPIC }))
+            .send()
+    })?;
+    // Copied, with the commit's stamp, and past the cut.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (id, next) = next_offset(&dest.http, support::TOPIC)?;
+        let applied = support::read_key(&dest.http, &camus_metadata::mirror::applied_key(&id))
+            .map(|raw| raw.parse::<i64>())
+            .transpose()?;
+        let raw = support::read_key(&dest.http, &camus_metadata::partition_storage_key(&id, 0))
+            .ok_or("no mirror partition")?;
+        let copied = camus_metadata::parse_partition(&raw)?.commit_stamps;
+        if next == 2 && applied.is_some_and(|applied| applied > cut) && copied == stamped {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("not copied: next {next}, applied {applied:?}, {copied:?}").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    let done = client
+        .post(format!("http://{}/admin/mirror/cut", dest.http))
+        .json(&serde_json::json!({ "cut": cut, "i_accept_data_loss": true }))
+        .send()?;
+    assert_eq!(done.status(), StatusCode::OK, "{}", done.text()?);
+    assert_eq!(
+        next_offset(&dest.http, support::TOPIC)?.1,
+        1,
+        "after is dropped"
+    );
+    let dest_addr = kafka_addr(&dest);
+    assert_eq!(
+        records_at(&dest_addr, 1)?,
+        Vec::<(i64, String)>::new(),
+        "the transaction had not committed by the cut"
+    );
+    assert_eq!(records_at(&dest_addr, 0)?, vec![(0, "t0".to_string())]);
+    Ok(())
+}
+
+/// A commit records its stamp on the spans it commits; an abort records
+/// none (ADR 0018, phase 3).
+#[test]
+fn a_commit_stamps_its_spans_and_an_abort_does_not() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = single(
+        dir.path(),
+        Opts::default()
+            .env("CAMUS_CLOCK_STAMPS", "true")
+            .env("CAMUS_FAILPOINT", "assumed-clock"),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while support::read_key(&node.http, "capability/applies-span-stamps/1").is_none() {
+        if std::time::Instant::now() > deadline {
+            return Err("span stamps never recorded".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // The gate opens on the tick after the key lands.
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    let addr = kafka_addr(&node);
+    let before = now_us()?;
+    let mut producer = txn::Producer::init(&addr)?;
+    assert_eq!(producer.send("committed")?, 0);
+    producer.end(true)?;
+    assert_eq!(producer.send("aborted")?, 1);
+    producer.end(false)?;
+    let (id, _) = next_offset(&node.http, support::TOPIC)?;
+    let raw = support::read_key(&node.http, &camus_metadata::partition_storage_key(&id, 0))
+        .ok_or("no partition")?;
+    let state = camus_metadata::parse_partition(&raw)?;
+    let committed = state.txn_committed.first().ok_or("no committed span")?;
+    assert_eq!(state.commit_stamps.len(), 1, "{:?}", state.commit_stamps);
+    let stamp = state
+        .commit_stamp(committed)
+        .ok_or("the commit has no stamp")?;
+    assert!(stamp > before, "stamped at the commit");
+    Ok(())
+}

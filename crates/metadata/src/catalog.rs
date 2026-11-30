@@ -239,6 +239,101 @@ pub struct Partition {
     /// Rows written before shards had ids are on shard 0.
     #[serde(default)]
     pub shard: u32,
+    /// The commit stamp of committed spans that have one (ADR 0018, phase
+    /// 3), kept beside them so a span's equality does not change. At most
+    /// one per span in `txn_committed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_stamps: Vec<CommitStamp>,
+}
+
+impl Partition {
+    /// The commit stamp of the committed span `span`, if it has one.
+    pub fn commit_stamp(&self, span: &Span) -> Option<i64> {
+        self.commit_stamps
+            .iter()
+            .find(|stamp| stamp.start == span.start && stamp.producer_id == span.producer_id)
+            .map(|stamp| stamp.stamp)
+    }
+}
+
+/// When a committed span's transaction committed, by the committing
+/// broker's clock: `latest` as it proposed the commit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitStamp {
+    /// The span's start.
+    pub start: i64,
+    /// The span's producer.
+    pub producer_id: Option<i64>,
+    /// Unix microseconds.
+    pub stamp: i64,
+}
+
+/// Set the commit stamp of one committed span (ADR 0018, phase 3). Every
+/// field is always written, as the log is postcard.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpanStamp {
+    /// Topic name.
+    pub topic: String,
+    /// Partition index.
+    pub partition: i32,
+    /// The span's start.
+    pub start: i64,
+    /// The span's producer.
+    pub producer_id: Option<i64>,
+    /// Unix microseconds.
+    pub stamp: i64,
+}
+
+/// Give committed spans their commit stamps. A stamp for a span that is
+/// not committed, or that has one, changes nothing, so it can ride after
+/// the commit or copy that writes the span, in the same entry.
+pub fn stamp_spans(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    stamps: &[SpanStamp],
+) -> Result<Outcome, String> {
+    let mut rows: BTreeMap<String, Partition> = BTreeMap::new();
+    for stamp in stamps {
+        let Some(raw) = get(&topic_key(&stamp.topic))? else {
+            continue;
+        };
+        let topic = parse_topic(&raw)?;
+        let key = part_key(&topic.id, stamp.partition);
+        if !rows.contains_key(&key) {
+            let Some(raw) = get(&key)? else {
+                continue;
+            };
+            rows.insert(key.clone(), parse_partition(&raw)?);
+        }
+        let Some(state) = rows.get_mut(&key) else {
+            continue;
+        };
+        let span = state
+            .txn_committed
+            .iter()
+            .find(|span| span.start == stamp.start && span.producer_id == stamp.producer_id);
+        let Some(span) = span.cloned() else {
+            continue;
+        };
+        if state.commit_stamp(&span).is_none() {
+            state.commit_stamps.push(CommitStamp {
+                start: span.start,
+                producer_id: span.producer_id,
+                stamp: stamp.stamp,
+            });
+        }
+    }
+    let mut put = Vec::new();
+    for (key, state) in rows {
+        put.push((
+            key,
+            serde_json::to_string(&state).map_err(|err| err.to_string())?,
+        ));
+    }
+    Ok(Outcome::Change {
+        put,
+        del: Vec::new(),
+        value: None,
+    })
 }
 
 /// An offset range, inclusive start, exclusive end.
@@ -379,6 +474,22 @@ pub(crate) fn prune_spans(state: &mut Partition) {
     let log_start = state.log_start;
     state.txn_committed.retain(|span| span.end > log_start);
     state.txn_aborted.retain(|span| span.end > log_start);
+    prune_commit_stamps(state);
+}
+
+/// Drop commit stamps whose committed span is gone.
+pub(crate) fn prune_commit_stamps(state: &mut Partition) {
+    if state.commit_stamps.is_empty() {
+        return;
+    }
+    let committed: std::collections::BTreeSet<(i64, Option<i64>)> = state
+        .txn_committed
+        .iter()
+        .map(|span| (span.start, span.producer_id))
+        .collect();
+    state
+        .commit_stamps
+        .retain(|stamp| committed.contains(&(stamp.start, stamp.producer_id)));
 }
 
 /// Move a row's legacy extents to keys of their own, keeping only those that
@@ -587,6 +698,7 @@ pub(crate) fn create_topic_as(
             txn_aborted: Vec::new(),
             epochs: Vec::new(),
             shard: placer.next(),
+            commit_stamps: Vec::new(),
         };
         put.push((
             part_key(&id, partition),
@@ -974,6 +1086,76 @@ pub(crate) fn scan_map(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_span_takes_one_commit_stamp_and_others_change_nothing() -> Result<(), String> {
+        let mut map: HashMap<String, String> = HashMap::new();
+        let topic = Topic::new("events", "events-id", 1, "wal");
+        map.insert(
+            topic_key("events"),
+            serde_json::to_string(&topic).map_err(|e| e.to_string())?,
+        );
+        let mut state = Partition {
+            next_offset: 10,
+            log_start: 0,
+            leader_epoch: 0,
+            extents: Vec::new(),
+            txn_committed: vec![Span {
+                start: 2,
+                end: 4,
+                producer_id: Some(7),
+            }],
+            txn_aborted: vec![Span {
+                start: 5,
+                end: 6,
+                producer_id: Some(8),
+            }],
+            epochs: Vec::new(),
+            shard: 0,
+            commit_stamps: Vec::new(),
+        };
+        map.insert(
+            part_key("events-id", 0),
+            serde_json::to_string(&state).map_err(|e| e.to_string())?,
+        );
+        let stamp = |start, producer, at| SpanStamp {
+            topic: "events".into(),
+            partition: 0,
+            start,
+            producer_id: Some(producer),
+            stamp: at,
+        };
+        let apply = |map: &mut HashMap<String, String>, stamps: &[SpanStamp]| {
+            let snapshot = map.clone();
+            let get = |key: &str| Ok(snapshot.get(key).cloned());
+            if let Outcome::Change { put, .. } = stamp_spans(&get, stamps)? {
+                map.extend(put);
+            }
+            let raw = map.get(&part_key("events-id", 0)).ok_or("no row")?;
+            parse_partition(raw)
+        };
+        // An aborted span and a span that is not there take no stamp.
+        state = apply(
+            &mut map,
+            &[stamp(2, 7, 500), stamp(5, 8, 600), stamp(9, 7, 700)],
+        )?;
+        assert_eq!(
+            state.commit_stamps,
+            vec![CommitStamp {
+                start: 2,
+                producer_id: Some(7),
+                stamp: 500,
+            }]
+        );
+        // A second stamp for the same span keeps the first.
+        state = apply(&mut map, &[stamp(2, 7, 900)])?;
+        assert_eq!(state.commit_stamp(&state.txn_committed[0]), Some(500));
+        // Pruned with its span.
+        state.log_start = 5;
+        prune_spans(&mut state);
+        assert!(state.commit_stamps.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn publish_rejects_a_gap() {

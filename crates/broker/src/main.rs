@@ -943,6 +943,12 @@ fn applies_cuts_key(node: NodeId) -> String {
     format!("capability/applies-mirror-cuts/{node}")
 }
 
+/// Metadata key a broker writes once it applies `StampSpans` and
+/// `CutMirrorsAt` (ADR 0018, phase 3).
+fn applies_span_stamps_key(node: NodeId) -> String {
+    format!("capability/applies-span-stamps/{node}")
+}
+
 /// Shards whose entries are being stamped, as `gate_stamps` last set them.
 static STAMPING_SHARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -958,6 +964,7 @@ async fn gate_stamps(admin: Arc<Admin>) {
         reads_stamps_key(admin.node_id),
         reads_stamped_objects_key(admin.node_id),
         applies_cuts_key(admin.node_id),
+        applies_span_stamps_key(admin.node_id),
     ];
     let clock_on = admin.settings.is_true("clock.stamps");
     let has = |key: String| admin.node.read_local(&key).ok().flatten().is_some();
@@ -997,6 +1004,12 @@ async fn gate_stamps(admin: Arc<Admin>) {
                 .iter()
                 .all(|member| has(reads_stamped_objects_key(*member)));
         kafka::STAMPED_OBJECTS.store(objects, std::sync::atomic::Ordering::Release);
+        let spans = clock_on
+            && !members.is_empty()
+            && members
+                .iter()
+                .all(|member| has(applies_span_stamps_key(*member)));
+        kafka::SPAN_STAMPS.store(spans, std::sync::atomic::Ordering::Release);
         let mut stamping = 0;
         for (_, shard) in admin.wal.all() {
             let members = shard.members();
@@ -1957,16 +1970,16 @@ async fn cut_mirrors(
         .nodes()
         .map(|(id, _)| *id)
         .collect();
+    let has = |key: String| admin.node.read_local(&key).ok().flatten().is_some();
+    // Read once: the plan and the command must agree on whether commit
+    // stamps decide which transactions the cut keeps.
+    let at_stamp = !members.is_empty()
+        && members
+            .iter()
+            .all(|member| has(applies_span_stamps_key(*member)));
     let missing: Vec<NodeId> = members
         .into_iter()
-        .filter(|member| {
-            admin
-                .node
-                .read_local(&applies_cuts_key(*member))
-                .ok()
-                .flatten()
-                .is_none()
-        })
+        .filter(|member| !has(applies_cuts_key(*member)))
         .collect();
     if !missing.is_empty() {
         return Err((
@@ -1983,6 +1996,7 @@ async fn cut_mirrors(
         kafka.bucket(),
         body.cut,
         body.split_transactions,
+        at_stamp,
     )
     .await
     .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, format!("{err:#}")))?;
@@ -1997,7 +2011,17 @@ async fn cut_mirrors(
             })
         })
         .collect();
-    let response = metadata_apply(&admin, Command::CutMirrors { cuts, all: true })
+    // Every member applies cuts at a stamp: commits after it are aborted.
+    let command = if at_stamp {
+        Command::CutMirrorsAt {
+            cuts,
+            all: true,
+            at: body.cut,
+        }
+    } else {
+        Command::CutMirrors { cuts, all: true }
+    };
+    let response = metadata_apply(&admin, command)
         .await
         .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
     match response.error_code {

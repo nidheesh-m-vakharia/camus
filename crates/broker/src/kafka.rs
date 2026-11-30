@@ -171,6 +171,19 @@ pub static R2_CLOCK: std::sync::OnceLock<Arc<dyn camus_raft::clock::Clock>> =
 /// two clocks' error bounds.
 static R2_FLOOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 
+/// Whether every metadata member applies `StampSpans` and `CutMirrorsAt`,
+/// with `clock.stamps` on, as `gate_stamps` last found (ADR 0018, phase 3).
+pub static SPAN_STAMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A transaction commit's stamp, the clock's `latest` now, while span
+/// stamps are on and the clock has a reading.
+fn commit_stamp() -> Option<i64> {
+    if !SPAN_STAMPS.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    Some(R2_CLOCK.get()?.now()?.latest_us)
+}
+
 /// Whether `topic` sets `mirror.commit.wait`.
 fn commits_wait(topic: &Topic) -> bool {
     topic.config("mirror.commit.wait") == "true"

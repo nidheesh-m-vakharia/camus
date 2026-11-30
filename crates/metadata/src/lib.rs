@@ -27,8 +27,9 @@ pub use acl::{
 pub use admin::{ConfigChange, ConfigEdit, Item, OffsetDrop, PartitionIncrease, RecordCut};
 pub use catalog::{
     extent_key, extent_range, extents_after, frontier_key, parse_partition, parse_topic,
-    partition_storage_key, topic_extent_prefix, topic_index_key, topic_storage_key, EpochStart,
-    Extent, ExtentStamp, Partition, PublishPart, Scan, Span, StampRange, Topic, SHARDS,
+    partition_storage_key, topic_extent_prefix, topic_index_key, topic_storage_key, CommitStamp,
+    EpochStart, Extent, ExtentStamp, Partition, PublishPart, Scan, Span, SpanStamp, StampRange,
+    Topic, SHARDS,
 };
 pub use producers::{sequence_key, ProducerNote};
 pub use txn::{
@@ -429,6 +430,24 @@ pub enum Command {
         cuts: Vec<mirror::MirrorCut>,
         /// The cuts cover every mirror topic: refused if one is missing.
         all: bool,
+    },
+    /// Give committed spans the stamp of their commit (ADR 0018, phase 3).
+    /// Rides after the commit, or the mirror copy, that writes the spans.
+    /// Applied only once every metadata member has said it applies them.
+    StampSpans {
+        /// One per span.
+        stamps: Vec<catalog::SpanStamp>,
+    },
+    /// [`Command::CutMirrors`] at the stamp `at`: a committed span whose
+    /// commit stamp is past `at` had not committed by the cut, so it is
+    /// aborted. Same gate as [`Command::StampSpans`].
+    CutMirrorsAt {
+        /// One per partition.
+        cuts: Vec<mirror::MirrorCut>,
+        /// The cuts cover every mirror topic.
+        all: bool,
+        /// The cut, in Unix microseconds.
+        at: i64,
     },
 }
 
@@ -930,6 +949,14 @@ mod command_tests {
             all: true,
         };
         assert_eq!(first(&cuts)?, 39);
+        let spans = Command::StampSpans { stamps: Vec::new() };
+        assert_eq!(first(&spans)?, 40);
+        let at = Command::CutMirrorsAt {
+            cuts: Vec::new(),
+            all: true,
+            at: 0,
+        };
+        assert_eq!(first(&at)?, 41);
         Ok(())
     }
 }

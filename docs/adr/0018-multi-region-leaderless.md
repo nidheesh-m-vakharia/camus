@@ -1364,7 +1364,8 @@ Step 3, second part, 2026-11-25: the cut.
     risk.
   - A producer that writes several partitions in transactions all the
     time will need it, or a cut where it was idle.
-  - Recording commit stamps would remove this. It is not built.
+  - Commit stamps, added 2026-11-30, narrow this to committed spans
+    with no stamp. See "Transaction commit stamps" below.
 - It is new apply logic, so it is gated. Each broker writes
   `capability/applies-mirror-cuts/{node}`, and a cut is refused with
   409 until every metadata member has. Each tick, `gate_stamps` now
@@ -1462,9 +1463,67 @@ Step 4, 2026-11-25: `mirror.commit.wait`.
 
 Phase 3 is complete: stamps, frontiers, the copier carrying stamps,
 applied watermarks, the cut, and the commit wait. Not built yet:
-- commit stamps for transactions, which would remove the
-  split-transaction guard;
 - passing frontiers on through a mirror of a mirror.
+
+Transaction commit stamps, 2026-11-30.
+
+- A committed span can carry the stamp of its commit: the committing
+  broker's `latest` as it proposed `EndTransaction`.
+  - The stamps live in the partition row's `commit_stamps` list, beside
+    `txn_committed`. A span's equality, which the copier uses to hold a
+    span copied twice once, does not change.
+  - A stamp is pruned with its span.
+- `StampSpans` (log position 40) sets them. It rides after the
+  `EndTransaction` commit in one `Batch`, for every span in the commit's
+  `ends`. A commit that is refused stamps nothing, and a span that
+  already has a stamp keeps it.
+- The copier sends `StampSpans` after `PublishMirror` for each copied
+  committed span the source had stamped, so a mirror holds the source's
+  commit times.
+- `CutMirrorsAt` (log position 41) is `CutMirrors` with the cut's stamp.
+  A committed span whose commit stamp is past the cut had not committed
+  by the cut, so it becomes an aborted span. That holds in every
+  partition, including one where all its batches are below the cut's
+  offset. A span with no stamp is cut by offset alone, as before.
+- Both are new apply logic, gated together. Each broker writes
+  `capability/applies-span-stamps/{node}`. `SPAN_STAMPS` is on while
+  `clock.stamps` is on here and every metadata member has that key.
+  Until then, commits carry no stamps and the cut route sends
+  `CutMirrors`.
+- The planner's split-transaction guard now counts only kept committed
+  spans without a stamp, when cuts apply at a stamp. With every commit
+  stamped, a cut no longer needs `--split-transactions`.
+- A commit stamp comes from the coordinator's clock and a batch's from
+  its leader's, so two hosts within `2ε`. A transaction committed within
+  `2ε` of the cut can still be split.
+- The cut route reads the span-stamp capability of every member once,
+  at the request. The split guard and the choice of `CutMirrorsAt` use
+  that one answer, so a member joining in between cannot make them
+  disagree.
+- A commit that touches a `mirror.commit.wait` topic is acked, like a
+  produce there, once the clock is past its commit stamp. The wait comes
+  after the commit's WAL spans close, and is limited to 30 seconds.
+- Pruning stamps and finding them in a cut build a set once per
+  partition, so the commit path stays linear in the spans.
+- Like extent stamps, commit stamps sit in JSON an older broker can
+  read but rewrites without them. After a downgrade, or an older member
+  joining, members can disagree on which spans carry stamps. Do not
+  downgrade past this release once commits are stamped.
+- Tests:
+  - `stamp_spans` stamps only committed spans, keeps a first stamp, and
+    prunes a stamp with its span.
+  - `a_commit_stamps_its_spans_and_an_abort_does_not`, without MinIO: a
+    committed transaction's span takes a stamp after the commit began,
+    and an aborted one takes none.
+  - A cut at a stamp aborts a span committed after it in every
+    partition, and leaves an unstamped span as it was.
+  - With MinIO, `a_cut_aborts_a_transaction_committed_after_it`: a
+    transaction writes `t0`, the cut's time is taken, then it commits,
+    and a plain record follows.
+    - The source's commit stamp is past the cut, and it reaches the
+      mirror.
+    - The cut drops the plain record and keeps `t0`'s batch as aborted.
+      `read_committed` shows nothing, and `read_uncommitted` shows `t0`.
 
 Restore re-stamps extents, 2026-11-30.
 
