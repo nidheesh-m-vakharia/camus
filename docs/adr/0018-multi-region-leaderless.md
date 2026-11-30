@@ -1415,3 +1415,55 @@ Step 3, second part, 2026-11-25: the cut.
       extent. Source B's are dropped whole.
     - Both topics are then writable at the offsets after the cut.
 
+Step 4, 2026-11-25: `mirror.commit.wait`.
+
+- A topic config, default `false`, settable at creation or later. It is
+  in `docs/compatibility.md` as a Camus-only config.
+- With it on, a produce's ack waits until the clock's `earliest` is past
+  the batch's stamp. Any batch appended after the ack, on any host, then
+  takes a higher stamp, so every cut orders the two strictly, whatever
+  `2ε` is.
+  - On `wal`, the WAL apply returns the stamp it stored, after the
+    partition floor raised it, in its in-memory result. The produce
+    waits on that after the commit.
+  - On `r2`, `enqueue` returns the stamp the item took. The produce
+    waits on it after the publish acks, outside the flush, so the flush
+    lock is never held through a wait.
+- The wait is about `2 × maxerror` from the moment the stamp was taken,
+  less the commit time already spent. If the wait outlives the request's
+  timeout, the produce gets `REQUEST_TIMED_OUT` with the batch already
+  written, as with any late ack. A batch with no stamp, from no clock
+  reading or stamping off, does not wait. A cut cannot place it either
+  way.
+- The wait comes after a transactional batch's span is noted, so a wait
+  that times out never leaves a committed batch outside its span. The
+  config is read when the produce arrives, so acks cost no extra
+  metadata read.
+- An idempotent retry of a `wal` batch is acked as a replay. That replay
+  waits on the partition's stamp floor, which is at or above the
+  original's stamp, so a retry of a timed-out wait still waits long
+  enough.
+- Known gap: an `r2` replay waits on a fresh stamp. On the same leader
+  that stamp is at or above the original's. After a metadata leader
+  change it can be up to `2ε` below. That needs the original's wait to
+  time out and a leader change within the retry, and `r2` keeps no
+  persisted floor to close it.
+- A stamped batch whose clock has since lost its reading waits out the
+  produce timeout and answers `REQUEST_TIMED_OUT`. While the clock has
+  no reading, a waiting topic acks nothing. Producers retry, and
+  idempotent retries are replays as above.
+- Metrics: `camus_mirror_commit_waits_total` and
+  `camus_mirror_commit_wait_microseconds_total`.
+- Tests: `a_waiting_topic_holds_each_ack_until_the_clock_passes_its_stamp`
+  produces to a `wal` topic without the config, and nothing waits.
+  With it set, each of three acks is counted once its clock passed its
+  stamp. With MinIO, so does an `r2` topic's. The count rises only on
+  the path that saw `earliest` past the stamp.
+
+Phase 3 is complete: stamps, frontiers, the copier carrying stamps,
+applied watermarks, the cut, and the commit wait. Not built yet:
+- commit stamps for transactions, which would remove the
+  split-transaction guard;
+- re-stamping extents when restoring from footers;
+- passing frontiers on through a mirror of a mirror.
+

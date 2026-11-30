@@ -171,6 +171,52 @@ pub static R2_CLOCK: std::sync::OnceLock<Arc<dyn camus_raft::clock::Clock>> =
 /// two clocks' error bounds.
 static R2_FLOOR: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 
+/// Whether `topic` sets `mirror.commit.wait`.
+fn commits_wait(topic: &Topic) -> bool {
+    topic.config("mirror.commit.wait") == "true"
+}
+
+/// Produces that waited for the clock before their ack, and the
+/// microseconds they waited in all.
+pub static COMMIT_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static COMMIT_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Hold an ack until the clock's `earliest` is past `stamp` (ADR 0018,
+/// phase 3, `mirror.commit.wait`). Any batch appended after the ack then
+/// carries a higher stamp, on any host, so every cut orders the two.
+/// Without a clock nothing was stamped, and nothing waits. A wait that
+/// outlives the produce deadline answers `REQUEST_TIMED_OUT`; the batch is
+/// already committed, as with any late ack.
+async fn commit_wait(stamp: i64, deadline: Instant) -> Result<(), i16> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(clock) = R2_CLOCK.get() else {
+        return Ok(());
+    };
+    let started = Instant::now();
+    loop {
+        let reading = clock.now();
+        if reading.is_some_and(|now| now.earliest_us > stamp) {
+            COMMIT_WAITS.fetch_add(1, Relaxed);
+            COMMIT_WAIT_US.fetch_add(
+                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                Relaxed,
+            );
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(REQUEST_TIMED_OUT);
+        }
+        // Sleep about until `earliest` passes the stamp; poll a bounded
+        // while when there is no reading.
+        let ahead = reading.map_or(1_000, |now| {
+            stamp.saturating_sub(now.earliest_us).saturating_add(1)
+        });
+        let ahead = Duration::from_micros(u64::try_from(ahead.clamp(50, 100_000)).unwrap_or(50));
+        tokio::time::sleep(ahead.min(left)).await;
+    }
+}
+
 /// An `r2` stamp now, or `None` with stamps off or no clock reading.
 fn r2_stamp() -> Option<i64> {
     let latest = R2_CLOCK.get()?.now()?.latest_us;
@@ -3528,11 +3574,17 @@ impl Kafka {
                 waiters.into_iter().zip(submitted.drain(..))
             {
                 let settled = match (queued, submitted) {
-                    (Queued::R2(rx), _) => {
+                    (Queued::R2(rx, stamp), _) => {
                         let wait = deadline.saturating_duration_since(Instant::now());
-                        match tokio::time::timeout(wait, rx).await {
+                        let settled = match tokio::time::timeout(wait, rx).await {
                             Ok(settled) => settled.unwrap_or(Err(NOT_LEADER)),
                             Err(_) => Err(REQUEST_TIMED_OUT),
+                        };
+                        match (settled, stamp) {
+                            (Ok(offset), Some(stamp)) => {
+                                commit_wait(stamp, deadline).await.map(|()| offset)
+                            }
+                            (settled, _) => settled,
                         }
                     }
                     (Queued::Wal(produce), Some(Ok(pending))) => {
@@ -3586,7 +3638,7 @@ impl Kafka {
                 .iter()
                 .map(|&index| match &mut waiters[index].2 {
                     Queued::Wal(produce) => produce.append.take().expect("unsubmitted append"),
-                    Queued::R2(_) => unreachable!("indexes hold wal waiters"),
+                    Queued::R2(..) => unreachable!("indexes hold wal waiters"),
                 })
                 .collect();
             match shard.submit(appends).await {
@@ -3626,6 +3678,26 @@ impl Kafka {
             return Err(response.error_code);
         }
         self.arrived(&produce.topic, produce.partition);
+        // The wait comes after the transaction is noted, so a wait that
+        // times out never leaves a committed batch outside its span.
+        let wait = response
+            .stamp
+            .filter(|_| produce.commit_wait)
+            .map(|stamp| (stamp, produce.deadline));
+        let offset = self.note_wal_txn(produce, response.base_offset).await?;
+        if let Some((stamp, deadline)) = wait {
+            commit_wait(stamp, deadline).await?;
+        }
+        Ok(offset)
+    }
+
+    /// Record a committed transactional batch's span, when the transaction
+    /// ended before the batch committed.
+    async fn note_wal_txn(&self, produce: WalProduce, base_offset: i64) -> Result<i64, i16> {
+        let response = camus_wal::Response {
+            base_offset,
+            ..Default::default()
+        };
         if let Some((id, producer, epoch)) = produce.txn {
             // The WAL apply recorded the span. Metadata hears about it at
             // EndTxn. A batch that commits after the transaction ended is
@@ -3768,7 +3840,7 @@ impl Kafka {
             )
             .await;
         // A full `r2.buffer.limit` holds the produce in `enqueue`; report it.
-        let waited = match waited {
+        let (waited, stamp) = match waited {
             Ok(waited) => waited,
             Err(held_for) => {
                 *held = (*held).max(held_for);
@@ -3779,7 +3851,8 @@ impl Kafka {
         if acks == 0 {
             Ok(None)
         } else {
-            Ok(Some(Queued::R2(rx)))
+            let wait = stamp.filter(|_| commits_wait(topic));
+            Ok(Some(Queued::R2(rx, wait)))
         }
     }
 
@@ -3848,6 +3921,7 @@ impl Kafka {
             partition,
             records: append.records,
             deadline: Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64),
+            commit_wait: commits_wait(topic),
         };
         // ADR 0005 backpressure: past the disk limit, hold the produce until
         // an upload seals enough, and report the hold as throttle time. The
@@ -4207,7 +4281,12 @@ impl Kafka {
     /// flush to drain the buffer, until `deadline`. Returns how long it
     /// waited, or, past the deadline, `Err` with that time and nothing
     /// buffered.
-    async fn enqueue(&self, deadline: Instant, mut item: Item) -> Result<Duration, Duration> {
+    /// With the waited time, returns the stamp the item took.
+    async fn enqueue(
+        &self,
+        deadline: Instant,
+        mut item: Item,
+    ) -> Result<(Duration, Option<i64>), Duration> {
         use std::sync::atomic::Ordering::Relaxed;
         let started = Instant::now();
         let size = item.raw.len();
@@ -4227,19 +4306,21 @@ impl Kafka {
             }
         }
         let waited = started.elapsed();
+        let stamp;
         {
             // Stamped under the lock, so stamps follow the buffer order that
             // offsets are assigned in.
             let mut buffer = self.buf.lock().await;
             item.stamp = r2_stamp();
             item.term = self.leading_term();
+            stamp = item.stamp;
             buffer.push(item);
         }
         // A full object goes up now, from the flush task, not this producer.
         if self.buffered.fetch_add(size, Relaxed) + size >= FLUSH_BYTES {
             self.flush_now.notify_one();
         }
-        Ok(waited)
+        Ok((waited, stamp))
     }
 
     /// The `r2` frontier (ADR 0018, phase 3): a stamp such that every `r2`
@@ -5284,8 +5365,9 @@ fn wal_error_code(shard: &Shard, err: WriteError) -> i16 {
 
 /// One validated partition of a produce request, waiting to be committed.
 enum Queued {
-    /// Buffered for the next R2 flush.
-    R2(oneshot::Receiver<Result<i64, i16>>),
+    /// Buffered for the next R2 flush, with the stamp to wait out before
+    /// the ack when the topic sets `mirror.commit.wait`.
+    R2(oneshot::Receiver<Result<i64, i16>>, Option<i64>),
     /// Accepted for a WAL shard; [`Kafka::submit_wal`] queues it.
     Wal(WalProduce),
 }
@@ -5300,6 +5382,8 @@ struct WalProduce {
     partition: i32,
     records: i32,
     deadline: Instant,
+    /// The topic sets `mirror.commit.wait`, as read when the produce came.
+    commit_wait: bool,
 }
 
 /// `NoteTxn` applies the abort and reports the Kafka code in `value` when the

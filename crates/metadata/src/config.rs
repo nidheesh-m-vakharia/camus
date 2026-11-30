@@ -145,6 +145,9 @@ pub const SPECS: &[Spec] = &[
         effect: Effect::Applied,
         create_only: true,
     },
+    // ADR 0018, phase 3: hold each ack until the clock has passed the
+    // batch's stamp. A Camus config, with no Kafka counterpart.
+    applied("mirror.commit.wait", "false", Kind::Bool),
     accepted("compression.type", "producer", Kind::Only(&["producer"])),
     accepted("file.delete.delay.ms", "60000", Kind::Long { min: 0 }),
     accepted(

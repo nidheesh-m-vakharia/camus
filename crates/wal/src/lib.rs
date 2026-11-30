@@ -316,6 +316,10 @@ pub struct Response {
     /// For [`Command::Appends`]: one result per batch, in order.
     #[serde(default)]
     pub each: Vec<Response>,
+    /// The batch's clock stamp as applied, after the partition's floor
+    /// raised it (ADR 0018, phase 3). In memory only, never logged.
+    #[serde(default)]
+    pub stamp: Option<i64>,
 }
 
 /// Why a proposal did not commit.

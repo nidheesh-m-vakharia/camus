@@ -455,6 +455,12 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
          # HELP camus_frontier_reports_total Stamp frontiers this broker wrote to metadata, for WAL shards it leads and the r2 buffer.\n\
          # TYPE camus_frontier_reports_total counter\n\
          camus_frontier_reports_total {}\n\
+         # HELP camus_mirror_commit_waits_total Produce acks held until the clock passed the batch's stamp, on topics with mirror.commit.wait.\n\
+         # TYPE camus_mirror_commit_waits_total counter\n\
+         camus_mirror_commit_waits_total {}\n\
+         # HELP camus_mirror_commit_wait_microseconds_total Microseconds those acks were held, in all.\n\
+         # TYPE camus_mirror_commit_wait_microseconds_total counter\n\
+         camus_mirror_commit_wait_microseconds_total {}\n\
          # HELP camus_mirror_copied_bytes_total Batch bytes the mirror copier published into mirror topics.\n\
          # TYPE camus_mirror_copied_bytes_total counter\n\
          camus_mirror_copied_bytes_total {}\n\
@@ -512,6 +518,8 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
         camus_wal::STAMPED_BATCHES.load(Relaxed),
         camus_wal::UNSTAMPED_BATCHES.load(Relaxed),
         FRONTIER_REPORTS.load(Relaxed),
+        kafka::COMMIT_WAITS.load(Relaxed),
+        kafka::COMMIT_WAIT_US.load(Relaxed),
         mirror::COPIED_BYTES.load(Relaxed),
         mirror::STALLED.load(Relaxed),
         mirror::WAITING.load(Relaxed),
