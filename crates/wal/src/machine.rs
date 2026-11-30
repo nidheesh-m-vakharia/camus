@@ -1065,6 +1065,7 @@ fn apply_packed(
         base_offset: -1,
         error_code: 0,
         each,
+        stamp: None,
     }
 }
 
@@ -1091,6 +1092,7 @@ fn apply_at(
                         base_offset: -1,
                         error_code: 2,
                         each: Vec::new(),
+                        stamp: None,
                     };
                 }
             };
@@ -1111,14 +1113,19 @@ fn apply_at(
                         base_offset: -1,
                         error_code: code,
                         each: Vec::new(),
+                        stamp: None,
                     };
                 }
             };
             if let camus_protocol::idempotence::Class::Replay { base_offset } = class {
+                // The original's stamp is not kept, but the partition's
+                // floor is at or above it: a retry that waits on the floor
+                // waits at least as long as the original.
                 return Response {
                     base_offset,
                     error_code: 0,
                     each: Vec::new(),
+                    stamp: state.stamp_floor.get(&key).copied(),
                 };
             }
             // Validate in place. Sealing rewrites the base offset and epoch,
@@ -1130,6 +1137,7 @@ fn apply_at(
                         base_offset: -1,
                         error_code: 2,
                         each: Vec::new(),
+                        stamp: None,
                     };
                 }
             };
@@ -1142,6 +1150,7 @@ fn apply_at(
                         base_offset: -1,
                         error_code: 48,
                         each: Vec::new(),
+                        stamp: None,
                     };
                 }
                 let mut at = start;
@@ -1198,6 +1207,7 @@ fn apply_at(
                 base_offset: start,
                 error_code: 0,
                 each: Vec::new(),
+                stamp,
             }
         }
         Command::Seal { drops } => {
@@ -1214,6 +1224,7 @@ fn apply_at(
                 base_offset: -1,
                 error_code: 0,
                 each: Vec::new(),
+                stamp: None,
             }
         }
         Command::FinishTxn {
@@ -1240,6 +1251,7 @@ fn apply_at(
                 base_offset: -1,
                 error_code: 0,
                 each: Vec::new(),
+                stamp: None,
             }
         }
         Command::CloseTxn {
@@ -1255,6 +1267,7 @@ fn apply_at(
                 base_offset: -1,
                 error_code: 0,
                 each: Vec::new(),
+                stamp: None,
             }
         }
     }
@@ -1367,6 +1380,7 @@ impl RaftStateMachine<TypeConfig> for Arc<Machine> {
                     base_offset: -1,
                     error_code: 0,
                     each: Vec::new(),
+                    stamp: None,
                 },
                 EntryPayload::Normal(command) => {
                     apply_one(&mut state, command, entry.log_id.index, &offsets)
@@ -1378,6 +1392,7 @@ impl RaftStateMachine<TypeConfig> for Arc<Machine> {
                         base_offset: -1,
                         error_code: 0,
                         each: Vec::new(),
+                        stamp: None,
                     }
                 }
             };

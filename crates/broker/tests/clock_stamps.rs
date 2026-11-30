@@ -311,3 +311,83 @@ fn uploads_carry_stamps_into_footers_and_extents() -> TestResult {
     }
     Ok(())
 }
+
+/// Set `name` to `value` on `topic` through `IncrementalAlterConfigs`.
+fn set_config(
+    addr: &str,
+    topic: &'static str,
+    name: &'static str,
+    value: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use camus_protocol::messages::incremental_alter_configs_request::{
+        AlterConfigsResource, AlterableConfig,
+    };
+    use camus_protocol::messages::incremental_alter_configs_response::IncrementalAlterConfigsResponse;
+    use camus_protocol::messages::{ApiKey, IncrementalAlterConfigsRequest};
+    use camus_protocol::protocol::StrBytes;
+    let mut stream = support::connect(addr);
+    let mut resource = AlterConfigsResource::default();
+    resource.resource_type = 2;
+    resource.resource_name = StrBytes::from_static_str(topic);
+    resource.configs = vec![AlterableConfig::default()
+        .with_name(StrBytes::from_static_str(name))
+        .with_config_operation(0)
+        .with_value(Some(StrBytes::from_static_str(value)))];
+    support::send(
+        &mut stream,
+        ApiKey::IncrementalAlterConfigs,
+        1,
+        &IncrementalAlterConfigsRequest::default().with_resources(vec![resource]),
+    );
+    let response = support::recv::<IncrementalAlterConfigsResponse>(&mut stream, 1);
+    let code = response
+        .responses
+        .first()
+        .map(|result| result.error_code)
+        .ok_or("no result")?;
+    if code != 0 {
+        return Err(format!("setting {name} on {topic}: {code}").into());
+    }
+    Ok(())
+}
+
+/// With `mirror.commit.wait`, every acked produce to a `wal` or an `r2`
+/// topic is held until the clock's earliest has passed its stamp. A topic
+/// without it never waits.
+#[test]
+fn a_waiting_topic_holds_each_ack_until_the_clock_passes_its_stamp() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = single(
+        dir.path(),
+        Opts::default()
+            .env("CAMUS_CLOCK_STAMPS", "true")
+            .env("CAMUS_FAILPOINT", "assumed-clock"),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while series(&node.http, "camus_wal_stamping_shards")? == 0 {
+        if std::time::Instant::now() > deadline {
+            return Err("the shard never started stamping".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let addr = kafka_addr(&node);
+    // Not waiting: no ack is held.
+    for at in 0..3 {
+        assert_eq!(produce(&addr, &format!("plain-{at}")), (0, at));
+    }
+    assert_eq!(series(&node.http, "camus_mirror_commit_waits_total")?, 0);
+
+    set_config(&addr, support::TOPIC, "mirror.commit.wait", "true")?;
+    for at in 3..6 {
+        assert_eq!(produce(&addr, &format!("waited-{at}")), (0, at));
+    }
+    assert_eq!(series(&node.http, "camus_mirror_commit_waits_total")?, 3);
+    // An `r2` ack needs the upload.
+    if std::env::var("CAMUS_MINIO").ok().as_deref() == Some("1") {
+        support::create_topic_named(&addr, "events", "r2", 1);
+        set_config(&addr, "events", "mirror.commit.wait", "true")?;
+        assert_eq!(produce_to(&addr, "events", "r2-waited"), 0);
+        assert_eq!(series(&node.http, "camus_mirror_commit_waits_total")?, 4);
+    }
+    Ok(())
+}

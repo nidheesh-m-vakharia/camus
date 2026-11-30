@@ -212,6 +212,7 @@ source.
 | --- | --- |
 | `cleanup.policy`, `retention.ms`, `retention.bytes`, `max.message.bytes`, `delete.retention.ms`, `min.compaction.lag.ms` | Stored and applied |
 | `durability.mode` | Camus only. Set at creation, then read-only |
+| `mirror.commit.wait` | Camus only, default `false`. With `clock.stamps` on, each produce ack waits until the clock's earliest bound has passed the batch's stamp, about twice the clock's error bound, so every cross-source mirror cut orders it strictly (ADR 0018). A wait past the request timeout answers `REQUEST_TIMED_OUT` with the batch already written, as any late ack. While the host clock gives no reading, every ack on such a topic times out this way |
 | `message.timestamp.type=LogAppendTime`, `compression.type` other than `producer`, `unclean.leader.election.enable=true`, `remote.storage.enable=true`, any other name | `INVALID_CONFIG` (40) with a message |
 
 The configs in the next table are accepted and stored so existing tools keep
