@@ -161,6 +161,9 @@ pub struct ObjectSlice {
     pub max_timestamp: i64,
     /// Batch bytes, set when more than one object covers this range.
     pub bytes: Option<Vec<u8>>,
+    /// The batches' clock stamp, from a version 2 footer (ADR 0018,
+    /// phase 3).
+    pub stamp: Option<i64>,
 }
 
 /// What to write into a fresh metadata group.
@@ -170,6 +173,9 @@ pub struct RestorePlan {
     pub puts: Vec<(String, String)>,
     /// Extents past the snapshot's sealed end.
     pub publish: Vec<PublishPart>,
+    /// The stamp of each part in `publish` that has one, from its footer
+    /// entry, in the same order.
+    pub stamps: Vec<catalog::ExtentStamp>,
     /// `(topic id, partition)` whose overlapping objects disagree.
     pub offline: Vec<(String, i32)>,
 }
@@ -229,6 +235,7 @@ pub fn plan_restore(rows: &[(String, String)], slices: &[ObjectSlice]) -> Restor
     }
 
     let mut publish = Vec::new();
+    let mut stamps = Vec::new();
     let mut cursors: BTreeMap<(String, i32), i64> = sealed
         .iter()
         .map(|((id, partition), end)| ((id.clone(), *partition), *end))
@@ -252,6 +259,18 @@ pub fn plan_restore(rows: &[(String, String)], slices: &[ObjectSlice]) -> Restor
             let chosen = &slices[preferred(slices, indexes, &named)];
             if chosen.end <= cursor {
                 break;
+            }
+            if let Some(stamp) = chosen.stamp {
+                stamps.push(catalog::ExtentStamp {
+                    topic: name.clone(),
+                    partition,
+                    end: chosen.end,
+                    object_key: chosen.key.clone(),
+                    stamps: catalog::StampRange {
+                        min: stamp,
+                        max: stamp,
+                    },
+                });
             }
             publish.push(PublishPart {
                 epoch,
@@ -281,6 +300,7 @@ pub fn plan_restore(rows: &[(String, String)], slices: &[ObjectSlice]) -> Restor
     RestorePlan {
         puts,
         publish,
+        stamps,
         offline: offline_list,
     }
 }
@@ -397,6 +417,7 @@ mod tests {
             base_timestamp: 1,
             max_timestamp: 2,
             bytes: bytes.map(|bytes| bytes.to_vec()),
+            stamp: None,
         }
     }
 
@@ -441,6 +462,43 @@ mod tests {
         assert_eq!(plan.publish[0].object_key, "bundle/02.seg");
         assert_eq!(plan.publish[0].topic, "orders");
         assert_eq!(plan.publish[0].epoch, 3);
+    }
+
+    #[test]
+    fn rebuilt_extents_take_their_footer_stamps() {
+        let slices = vec![
+            ObjectSlice {
+                stamp: Some(700),
+                ..slice("bundle/01.seg", 0, 2, None)
+            },
+            slice("bundle/02.seg", 2, 4, None),
+            ObjectSlice {
+                stamp: Some(900),
+                ..slice("bundle/03.seg", 4, 6, None)
+            },
+        ];
+        let plan = plan_restore(&rows(0), &slices);
+        assert_eq!(plan.publish.len(), 3);
+        let stamped: Vec<(i64, &str, i64, i64)> = plan
+            .stamps
+            .iter()
+            .map(|stamp| {
+                (
+                    stamp.end,
+                    stamp.object_key.as_str(),
+                    stamp.stamps.min,
+                    stamp.stamps.max,
+                )
+            })
+            .collect();
+        assert_eq!(
+            stamped,
+            vec![
+                (2, "bundle/01.seg", 700, 700),
+                (6, "bundle/03.seg", 900, 900)
+            ],
+            "an unstamped footer entry gets none"
+        );
     }
 
     #[test]

@@ -39,19 +39,52 @@ pub async fn restore(node: &MetadataNode, bucket: &Bucket) -> anyhow::Result<ser
             anyhow::bail!("snapshot row was rejected ({})", response.error_code);
         }
     }
+    // Footers keep each batch's stamp; extents take them back only while
+    // every metadata member applies `StampExtents` (ADR 0018, phase 3).
+    let stamping = crate::kafka::STAMPED_OBJECTS.load(std::sync::atomic::Ordering::Acquire);
+    let mut stamped = 0;
+    // Stamps are in publish order, so one pass takes each chunk's own.
+    let mut next = 0;
     for chunk in plan.publish.chunks(PUTS) {
-        let response = node
-            .apply(Command::Publish {
-                parts: chunk.to_vec(),
-            })
-            .await?;
-        if response.error_code != 0 {
-            anyhow::bail!("rebuilt extent was rejected ({})", response.error_code);
+        let publish = Command::Publish {
+            parts: chunk.to_vec(),
+        };
+        let mut stamps = Vec::new();
+        for part in chunk {
+            let Some(stamp) = plan.stamps.get(next).filter(|_| stamping) else {
+                break;
+            };
+            if stamp.topic == part.topic
+                && stamp.partition == part.partition
+                && stamp.end == part.end
+            {
+                stamps.push(stamp.clone());
+                next += 1;
+            }
+        }
+        stamped += stamps.len();
+        let error_code = if stamps.is_empty() {
+            node.apply(publish).await?.error_code
+        } else {
+            // After the publish in one entry, so the extents exist.
+            let both = node
+                .apply(Command::Batch(vec![
+                    publish,
+                    Command::StampExtents { stamps },
+                ]))
+                .await?;
+            both.each
+                .first()
+                .map_or(both.error_code, |first| first.error_code)
+        };
+        if error_code != 0 {
+            anyhow::bail!("rebuilt extent was rejected ({error_code})");
         }
     }
     Ok(serde_json::json!({
         "rows": plan.puts.len(),
         "extents": plan.publish.len(),
+        "stamped": stamped,
         "offline": plan.offline,
     }))
 }
@@ -174,6 +207,7 @@ async fn object_slices(bucket: &Bucket) -> anyhow::Result<Vec<ObjectSlice>> {
                     base_timestamp: entry.base_timestamp,
                     max_timestamp: entry.max_timestamp,
                     bytes: None,
+                    stamp: entry.stamp,
                 });
             }
         }
