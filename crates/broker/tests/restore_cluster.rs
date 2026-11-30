@@ -107,9 +107,14 @@ fn a_restore_restamps_extents_from_their_footers() -> Result<(), Box<dyn std::er
     // footer.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let verified: serde_json::Value =
-            reqwest::blocking::get(format!("http://{}/admin/verify-snapshot", node.http))?
-                .json()?;
+        // Before the first snapshot the route answers an error in text.
+        let response =
+            reqwest::blocking::get(format!("http://{}/admin/verify-snapshot", node.http))?;
+        let verified: serde_json::Value = if response.status().is_success() {
+            response.json()?
+        } else {
+            serde_json::Value::Null
+        };
         if verified["topics"]
             .as_u64()
             .is_some_and(|topics| topics >= 1)
