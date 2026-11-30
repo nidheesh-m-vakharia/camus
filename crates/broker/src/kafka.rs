@@ -145,7 +145,9 @@ struct Item {
     records: i32,
     base_timestamp: i64,
     max_timestamp: i64,
-    ack: Option<oneshot::Sender<Result<i64, i16>>>,
+    /// The base offset, with, for a replay, the highest stamp of the extent
+    /// that holds the original, which is at or above the original's stamp.
+    ack: Option<oneshot::Sender<Result<(i64, Option<i64>), i16>>>,
     /// Set when every batch in `raw` belongs to this transaction.
     txn_id: Option<String>,
     producer_id: i64,
@@ -709,6 +711,25 @@ impl Kafka {
             disk_cache: None,
             flush_lock: Mutex::new(()),
         }
+    }
+
+    /// The highest stamp of the published extent of `partition` holding
+    /// `offset`, if it has stamps.
+    fn published_stamp(&self, topic: &str, partition: i32, offset: i64) -> Option<i64> {
+        let topic = self.topic(topic)?;
+        let state = self.partition_state(&topic, partition)?;
+        let scan = |from: &str, to: &str, limit: usize| {
+            self.node
+                .scan_range_local(from, to, limit)
+                .map_err(|err| err.to_string())
+        };
+        camus_metadata::extents_after(&scan, &topic.id, partition, &state, offset, 1)
+            .ok()?
+            .into_iter()
+            .next()
+            .filter(|extent| extent.start <= offset)?
+            .stamps
+            .map(|range| range.max)
     }
 
     /// This cluster's bucket.
@@ -3593,11 +3614,14 @@ impl Kafka {
                             Ok(settled) => settled.unwrap_or(Err(NOT_LEADER)),
                             Err(_) => Err(REQUEST_TIMED_OUT),
                         };
+                        // A replay waits on its original's extent too: after
+                        // a leader change, its own fresh stamp can be lower.
                         match (settled, stamp) {
-                            (Ok(offset), Some(stamp)) => {
+                            (Ok((offset, replayed)), Some(stamp)) => {
+                                let stamp = replayed.map_or(stamp, |replayed| stamp.max(replayed));
                                 commit_wait(stamp, deadline).await.map(|()| offset)
                             }
-                            (settled, _) => settled,
+                            (settled, _) => settled.map(|(offset, _)| offset),
                         }
                     }
                     (Queued::Wal(produce), Some(Ok(pending))) => {
@@ -4646,9 +4670,15 @@ impl Kafka {
         let mut appends = pieces.iter();
         for (item, plan) in items.into_iter().zip(plans) {
             let settled = match plan {
-                Plan::Replay(offset) => Ok(offset),
+                Plan::Replay(offset) => Ok((
+                    offset,
+                    self.published_stamp(&item.topic, item.partition, offset),
+                )),
                 Plan::Error(code) => Err(code),
-                Plan::Append => Ok(appends.next().expect("piece").start),
+                Plan::Append => appends
+                    .next()
+                    .map(|piece| (piece.start, None))
+                    .ok_or(STORAGE),
             };
             if let Some(ack) = item.ack {
                 let _ = ack.send(settled);
@@ -5380,7 +5410,10 @@ fn wal_error_code(shard: &Shard, err: WriteError) -> i16 {
 enum Queued {
     /// Buffered for the next R2 flush, with the stamp to wait out before
     /// the ack when the topic sets `mirror.commit.wait`.
-    R2(oneshot::Receiver<Result<i64, i16>>, Option<i64>),
+    R2(
+        oneshot::Receiver<Result<(i64, Option<i64>), i16>>,
+        Option<i64>,
+    ),
     /// Accepted for a WAL shard; [`Kafka::submit_wal`] queues it.
     Wal(WalProduce),
 }

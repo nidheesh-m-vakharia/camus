@@ -1444,11 +1444,14 @@ Step 4, 2026-11-25: `mirror.commit.wait`.
   waits on the partition's stamp floor, which is at or above the
   original's stamp, so a retry of a timed-out wait still waits long
   enough.
-- Known gap: an `r2` replay waits on a fresh stamp. On the same leader
-  that stamp is at or above the original's. After a metadata leader
-  change it can be up to `2ε` below. That needs the original's wait to
-  time out and a leader change within the retry, and `r2` keeps no
-  persisted floor to close it.
+- An `r2` replay takes a fresh stamp, which after a metadata leader
+  change can be up to `2ε` below the original's. Since 2026-11-30 the
+  flush also hands back the highest stamp of the published extent that
+  holds the original, which is at or above the original's stamp. The
+  produce waits on the higher of the two.
+  `an_r2_replay_on_a_waiting_topic_still_waits` (MinIO) checks that a
+  retry is acked at the original's offset and waits. The leader change
+  itself has no test.
 - A stamped batch whose clock has since lost its reading waits out the
   produce timeout and answers `REQUEST_TIMED_OUT`. While the clock has
   no reading, a waiting topic acks nothing. Producers retry, and
