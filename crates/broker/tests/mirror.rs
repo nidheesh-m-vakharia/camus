@@ -1971,3 +1971,150 @@ fn a_commit_stamps_its_spans_and_an_abort_does_not() -> TestResult {
     assert!(stamp > before, "stamped at the commit");
     Ok(())
 }
+
+/// Start a bare broker under `prefix` that mirrors from MinIO, with stamps
+/// and a snapshot every 200 ms, and wait until it takes stamped objects.
+fn stamped_mirror_node(
+    dir: &std::path::Path,
+    prefix: &str,
+) -> Result<support::Node, Box<dyn std::error::Error>> {
+    let node = support::Node::with(
+        1,
+        dir,
+        Opts::default()
+            .env("CAMUS_S3_PREFIX", prefix)
+            .env("CAMUS_META_SNAPSHOT_MS", "200")
+            .env("CAMUS_CLOCK_STAMPS", "true")
+            .env("CAMUS_FAILPOINT", "assumed-clock")
+            .env("CAMUS_MIRROR_COPY_MS", "200")
+            .env("CAMUS_MIRROR_UPSTREAM_ACCESS_KEY", "camus")
+            .env("CAMUS_MIRROR_UPSTREAM_SECRET_KEY", "camus-dev-secret"),
+    );
+    support::init(std::slice::from_ref(&node), &[1]);
+    support::wait_settled(&[&node]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while series(&node.http, "camus_stamped_objects")? == 0 {
+        if std::time::Instant::now() > deadline {
+            return Err("never took stamped objects".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(node)
+}
+
+/// Link `node` to the cluster under `prefix` as `upstream`, and mirror
+/// `TOPIC` from it.
+fn mirror_from(node: &support::Node, prefix: &str) -> TestResult {
+    let client = reqwest::blocking::Client::new();
+    let link = MirrorLink {
+        alias: "upstream".into(),
+        endpoint: "http://127.0.0.1:9100".into(),
+        region: "us-east-1".into(),
+        bucket: "camus".into(),
+        prefix: prefix.into(),
+        virtual_host: false,
+    };
+    until_ok(|| {
+        client
+            .post(format!("http://{}/admin/mirror/links", node.http))
+            .json(&link)
+            .send()
+    })?;
+    until_ok(|| {
+        client
+            .post(format!("http://{}/admin/mirror/topics", node.http))
+            .json(&serde_json::json!({ "alias": "upstream", "topic": support::TOPIC }))
+            .send()
+    })
+}
+
+/// `TOPIC`'s applied watermark on `http`, once there is one.
+fn applied_of(http: &str) -> Result<Option<i64>, Box<dyn std::error::Error>> {
+    let (id, _) = next_offset(http, support::TOPIC)?;
+    Ok(
+        support::read_key(http, &camus_metadata::mirror::applied_key(&id))
+            .map(|raw| raw.parse::<i64>())
+            .transpose()?,
+    )
+}
+
+/// A mirror of a mirror takes its watermark from the middle cluster's
+/// applied watermark, which covers the first cluster's stamps, not from
+/// the middle cluster's own frontiers, which do not (ADR 0018, phase 3).
+#[test]
+fn a_mirror_of_a_mirror_passes_the_first_sources_watermark_on() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("mirror chain test; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    let pid = std::process::id();
+    let prefixes = [
+        format!("chain-a-{pid}/"),
+        format!("chain-b-{pid}/"),
+        format!("chain-c-{pid}/"),
+    ];
+    let dirs = [
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    ];
+    let a = spawn_under(
+        dirs[0].path(),
+        &prefixes[0],
+        &[
+            ("CAMUS_CLOCK_STAMPS", "true"),
+            ("CAMUS_FAILPOINT", "assumed-clock"),
+        ],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while series(&a.http, "camus_stamped_objects")? == 0
+        || series(&a.http, "camus_wal_stamping_shards")? == 0
+    {
+        if std::time::Instant::now() > deadline {
+            return Err("the first source never stamped".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for at in 0..5 {
+        assert_eq!(produce(&kafka_addr(&a), &format!("record-{at}")), (0, at));
+    }
+    support::wait_sealed(&a.http, 5);
+
+    let b = stamped_mirror_node(dirs[1].path(), &prefixes[1])?;
+    mirror_from(&b, &prefixes[0])?;
+    let c = stamped_mirror_node(dirs[2].path(), &prefixes[2])?;
+    mirror_from(&c, &prefixes[1])?;
+
+    let highest = {
+        let (copied, _) = footer_stamps(&a.http, &prefixes[0], support::TOPIC)?;
+        copied
+            .iter()
+            .filter_map(|(_, _, stamp)| *stamp)
+            .max()
+            .ok_or("no stamps at the first source")?
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    let (at_c, at_b) = loop {
+        let at_c = applied_of(&c.http)?;
+        if let Some(at_c) = at_c.filter(|at_c| *at_c > highest) {
+            if next_offset(&c.http, support::TOPIC)?.1 == 5 {
+                break (
+                    at_c,
+                    applied_of(&b.http)?.ok_or("no watermark at the middle")?,
+                );
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(
+                format!("the end mirror's watermark {at_c:?} never passed {highest}").into(),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert!(
+        at_c <= at_b,
+        "the end mirror's watermark {at_c} is past the middle's {at_b}: taken from frontiers"
+    );
+    assert_eq!(support::read_all(&kafka_addr(&c), 5).len(), 5);
+    Ok(())
+}

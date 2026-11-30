@@ -423,12 +423,23 @@ async fn copy_round(
         for topic in linked.iter().copied() {
             // Every partition caught up with this snapshot, and the source
             // topic still the one mirrored, with as many partitions.
-            let mut caught_up = match source.topic(&topic.name).await {
-                Ok(Some(at_source)) => {
-                    topic.mirror_of.as_ref().map(|of| &of.topic_id) == Some(&at_source.id)
-                        && at_source.partitions == topic.partitions
-                }
-                _ => false,
+            let at_source = source.topic(&topic.name).await.ok().flatten();
+            let mut caught_up = at_source.as_ref().is_some_and(|at_source| {
+                topic.mirror_of.as_ref().map(|of| &of.topic_id) == Some(&at_source.id)
+                    && at_source.partitions == topic.partitions
+            });
+            // A source topic that is itself a mirror holds batches its own
+            // source stamped, which the source's frontiers do not cover. Its
+            // applied watermark does: every batch stamped below it is in
+            // that mirror, as this snapshot holds it.
+            let watermark = match at_source.as_ref().filter(|at| at.mirror_of.is_some()) {
+                Some(at_source) => source
+                    .row(&camus_metadata::mirror::applied_key(&at_source.id))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| raw.trim().parse::<i64>().ok()),
+                None => watermark,
             };
             for partition in 0..topic.partitions {
                 let at = (topic.id.clone(), partition);
