@@ -391,3 +391,118 @@ fn a_waiting_topic_holds_each_ack_until_the_clock_passes_its_stamp() -> TestResu
     }
     Ok(())
 }
+
+/// One idempotent batch of `value` from `producer` at `sequence`.
+fn idempotent_batch(
+    value: &str,
+    producer: i64,
+    epoch: i16,
+    sequence: i32,
+) -> Result<bytes::Bytes, Box<dyn std::error::Error>> {
+    use camus_protocol::records::{
+        Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+    };
+    let records = vec![Record {
+        transactional: false,
+        control: false,
+        delete_horizon: false,
+        partition_leader_epoch: -1,
+        producer_id: producer,
+        producer_epoch: epoch,
+        sequence,
+        timestamp_type: TimestampType::Creation,
+        offset: 0,
+        timestamp: 9,
+        key: Some(bytes::Bytes::from_static(b"k")),
+        value: Some(bytes::Bytes::copy_from_slice(value.as_bytes())),
+        headers: Default::default(),
+    }];
+    let mut buf = bytes::BytesMut::new();
+    RecordBatchEncoder::encode(
+        &mut buf,
+        &records,
+        &RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        },
+    )?;
+    Ok(buf.freeze())
+}
+
+/// Produce `batch` to `topic` partition 0: `(error code, base offset)`.
+fn produce_raw(addr: &str, topic: &'static str, batch: bytes::Bytes) -> (i16, i64) {
+    use camus_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+    use camus_protocol::messages::produce_response::ProduceResponse;
+    use camus_protocol::messages::{ApiKey, ProduceRequest, TopicName};
+    use camus_protocol::protocol::StrBytes;
+    let mut stream = support::connect(addr);
+    let mut data = TopicProduceData::default();
+    data.name = TopicName(StrBytes::from_static_str(topic));
+    data.partition_data = vec![PartitionProduceData::default()
+        .with_index(0)
+        .with_records(Some(batch))];
+    support::send(
+        &mut stream,
+        ApiKey::Produce,
+        9,
+        &ProduceRequest::default()
+            .with_acks(-1)
+            .with_timeout_ms(5_000)
+            .with_topic_data(vec![data]),
+    );
+    let response = support::recv::<ProduceResponse>(&mut stream, 9);
+    let partition = &response.responses[0].partition_responses[0];
+    (partition.error_code, partition.base_offset)
+}
+
+/// An idempotent retry on a waiting `r2` topic is acked at the original's
+/// offset, and waits too: on the original's extent stamp, which a new
+/// leader's fresh stamp could be below.
+#[test]
+fn an_r2_replay_on_a_waiting_topic_still_waits() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("r2 replay wait test; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    use camus_protocol::messages::{ApiKey, InitProducerIdRequest, InitProducerIdResponse};
+    let dir = tempfile::tempdir()?;
+    let node = single(
+        dir.path(),
+        Opts::default()
+            .env("CAMUS_CLOCK_STAMPS", "true")
+            .env("CAMUS_FAILPOINT", "assumed-clock")
+            .env(
+                "CAMUS_S3_PREFIX",
+                &format!("r2-replay-{}/", std::process::id()),
+            ),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while series(&node.http, "camus_stamped_objects")? == 0 {
+        if std::time::Instant::now() > deadline {
+            return Err("stamped objects never opened".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let addr = kafka_addr(&node);
+    support::create_topic_named(&addr, "events", "r2", 1);
+    set_config(&addr, "events", "mirror.commit.wait", "true")?;
+    let mut stream = support::connect(&addr);
+    support::send(
+        &mut stream,
+        ApiKey::InitProducerId,
+        4,
+        &InitProducerIdRequest::default().with_transaction_timeout_ms(60_000),
+    );
+    let started = support::recv::<InitProducerIdResponse>(&mut stream, 4);
+    assert_eq!(started.error_code, 0);
+    let batch = idempotent_batch("once", started.producer_id.0, started.producer_epoch, 0)?;
+    assert_eq!(produce_raw(&addr, "events", batch.clone()), (0, 0));
+    let waits = series(&node.http, "camus_mirror_commit_waits_total")?;
+    assert_eq!(produce_raw(&addr, "events", batch), (0, 0), "a replay");
+    assert_eq!(
+        series(&node.http, "camus_mirror_commit_waits_total")?,
+        waits + 1,
+        "the replay waited"
+    );
+    Ok(())
+}
