@@ -1365,7 +1365,7 @@ Step 3, second part, 2026-11-25: the cut.
   - A producer that writes several partitions in transactions all the
     time will need it, or a cut where it was idle.
   - Commit stamps, added 2026-11-30, narrow this to committed spans
-    with no stamp. See "Transaction commit stamps" below.
+    with no stamp. See "Transaction commit stamps".
 - It is new apply logic, so it is gated. Each broker writes
   `capability/applies-mirror-cuts/{node}`, and a cut is refused with
   409 until every metadata member has. Each tick, `gate_stamps` now
@@ -1462,8 +1462,27 @@ Step 4, 2026-11-25: `mirror.commit.wait`.
   the path that saw `earliest` past the stamp.
 
 Phase 3 is complete: stamps, frontiers, the copier carrying stamps,
-applied watermarks, the cut, and the commit wait. Not built yet:
-- passing frontiers on through a mirror of a mirror.
+applied watermarks, the cut, and the commit wait.
+
+A mirror of a mirror, 2026-11-30.
+
+- Cluster C may mirror a topic that is itself a mirror on cluster B,
+  of a topic on cluster A. Its batches carry A's stamps. B's own
+  frontiers cover only what B takes from its producers, so they say
+  nothing about these batches.
+- B's applied watermark for that topic does say it: every batch A
+  stamped below it is in B's mirror, as the snapshot holding the
+  watermark holds it. So when the source topic is a mirror, the copier
+  takes the source's `mirror-applied/{id}` row from the snapshot as the
+  watermark for that topic, not the source's frontiers. A source topic
+  that was promoted is not a mirror any more. Its later batches carry
+  B's stamps and its frontiers apply, as for any topic.
+- Test: with MinIO,
+  `a_mirror_of_a_mirror_passes_the_first_sources_watermark_on` chains
+  A, B and C.
+  - C's watermark passes every stamp A wrote and is never past B's.
+  - Taking it from B's frontiers instead fails the test, with C's
+    watermark ahead of B's.
 
 Transaction commit stamps, 2026-11-30.
 
