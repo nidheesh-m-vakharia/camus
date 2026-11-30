@@ -1138,8 +1138,8 @@ Step 2, first part, 2026-11-25: stamps in objects and extents.
   release, since its missing key shuts the gate only after it joins.
   Upgrade every broker before it joins, as for step 1.
 - Not yet:
-  - A restore from footers (ADR 0008) does not re-stamp extents, though
-    the footers keep the stamps.
+  - A restore from footers (ADR 0008) re-stamps extents since
+    2026-11-30, as below.
   - The mirror copier carries stamps since step 2's third part.
 - `CAMUS_FAILPOINT=assumed-clock` stamps with the system time and an
   assumed 1 ms bound, for tests on any host.
@@ -1464,6 +1464,24 @@ Phase 3 is complete: stamps, frontiers, the copier carrying stamps,
 applied watermarks, the cut, and the commit wait. Not built yet:
 - commit stamps for transactions, which would remove the
   split-transaction guard;
-- re-stamping extents when restoring from footers;
 - passing frontiers on through a mirror of a mirror.
+
+Restore re-stamps extents, 2026-11-30.
+
+- A restore (ADR 0008) rebuilds the extents past the snapshot's sealed
+  end from object footers, one per footer entry. Each now takes its
+  entry's stamp, from a version 2 footer. `StampExtents` rides after
+  each chunk's `Publish` in one `Batch`, as on upload. This happens only
+  while the stamped-objects gate is open on the restoring cluster.
+- An entry without a stamp gives its extent none. Extents restored from
+  the snapshot's rows keep the stamps those rows held.
+- The restore response counts the stamped extents as `stamped`.
+- Tests:
+  - `plan_restore` gives each stamped footer entry's extent its stamp,
+    and an unstamped one none.
+  - With MinIO, `a_restore_restamps_extents_from_their_footers` waits
+    until the stored snapshot holds the topic. It then produces, seals,
+    and wipes the disk before the next snapshot, so the extent comes
+    back from its footer. It checks that every restored extent has a
+    stamp and that the record reads back.
 
