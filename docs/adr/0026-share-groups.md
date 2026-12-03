@@ -1,6 +1,7 @@
 # ADR 0026: Share groups (KIP-932), keeping state in the WAL shard
 
-Status: Proposed
+Status: Accepted (2026-12-03), before the broker benchmarks (#136, #141),
+by the project owner's decision
 Date: 2026-11-16
 
 ## Context
@@ -43,8 +44,10 @@ therefore fails at startup with `UnsupportedVersionException`.
 
 ## Decision
 
-Implement share groups, after the broker benchmarks (#136, #141), in the
-four steps below. Until then, the current answers stay as they are.
+Implement share groups in the four steps below. Accepted on 2026-12-03
+ahead of the broker benchmarks (#136, #141), which this record first
+waited for. Until each step lands, the current answers stay as they
+are.
 
 ### Where the state lives
 
@@ -163,3 +166,46 @@ coordinator; three weeks for step 2; one week for step 3.
 - **A share coordinator and `__share_group_state` topic, as in Kafka.**
   This adds an internal topic and a coordinator role, only to persist what
   the WAL shard already replicates. Rejected.
+
+## As built
+
+Step 0, 2026-12-03: client check.
+
+A single Apache Kafka 4.4.0 broker in KRaft mode ran with its defaults,
+which finalise `share.version` at level 2. The 4.4.0 tools ran against
+it with `NetworkClient` logging at `DEBUG`. Each tool sent these
+requests, besides `ApiVersions` and `Metadata`:
+
+| Tool and command | Requests |
+| --- | --- |
+| `kafka-console-share-consumer.sh` | `FindCoordinator` v6 (key type 0, the group), `ShareGroupHeartbeat` v1, `ShareFetch` v2, `ShareAcknowledge` v2 |
+| `kafka-configs.sh --entity-type groups --add-config share.auto.offset.reset=earliest` | `IncrementalAlterConfigs` v1, group resource |
+| `kafka-share-groups.sh --list` | `ListGroups` v5 |
+| `--describe`, with `--members` or `--state` | `FindCoordinator` v6, `ShareGroupDescribe` v1, and for offsets `DescribeShareGroupOffsets` v1 |
+| `--reset-offsets --to-earliest --execute` | `ShareGroupDescribe` v1, `DescribeCluster` v2, `DescribeTopicPartitions` v0, `ListOffsets` v11, `AlterShareGroupOffsets` v0 |
+| `--delete-offsets` | `DeleteShareGroupOffsets` v0 |
+| `--delete` | `ListGroups` v5, `DeleteGroups` v3 |
+
+What this settles:
+
+- A share consumer finds its coordinator with key type 0, as step 1
+  assumed. Key type 2 was not sent.
+- `ShareFetch` and `ShareAcknowledge` are used at version 2, so step 2
+  needs v2, with KIP-1206 and KIP-1222, from the start.
+- The broker's `ApiVersions` lists `share.version` among its finalised
+  features. Camus must report it at level 2 when it serves these APIs.
+- The group's `share.auto.offset.reset` defaults to `latest`. A
+  consumer that joins after the records are written gets none until the
+  group is set to `earliest`, as Kafka does.
+- `IncrementalAlterConfigs` must accept group resources with the share
+  configs.
+- The other clients, as found on 2026-12-03:
+  - librdkafka has a preview share consumer from v2.15.0 (2026-06-30),
+    which its release notes say is not for production. The Python, Go
+    and .NET Confluent clients wrap it.
+  - franz-go has a share group client (`kgo.ShareGroup`), going by a
+    third-party connector's documentation. Its own documentation was
+    not checked.
+  - No support was found in KafkaJS.
+  - The interop matrix therefore starts with the Java client and the
+    4.4.0 tools, and adds librdkafka's preview once step 2 lands.
