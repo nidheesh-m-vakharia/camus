@@ -186,6 +186,10 @@ fn commit_stamp() -> Option<i64> {
     Some(R2_CLOCK.get()?.now()?.latest_us)
 }
 
+/// Whether every metadata member applies `StampExtentsAt`, as `gate_stamps`
+/// last found (ADR 0018, phase 3).
+pub static STAMP_TERMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether `topic` sets `mirror.commit.wait`.
 fn commits_wait(topic: &Topic) -> bool {
     topic.config("mirror.commit.wait") == "true"
@@ -4635,8 +4639,18 @@ impl Kafka {
             let parts = coalesce(parts);
             let stamps = extent_stamps(&parts, &stamped);
             // After the publish in the same entry, so the extents exist.
+            // With the term the items were stamped in, once every member
+            // reads it, so a publish that waited out two elections lands
+            // unstamped.
             if !stamps.is_empty() {
-                span_notes.push(Command::StampExtents { stamps });
+                let term = items
+                    .first()
+                    .and_then(|item| item.term)
+                    .filter(|_| STAMP_TERMS.load(std::sync::atomic::Ordering::Acquire));
+                span_notes.push(match term {
+                    Some(term) => Command::StampExtentsAt { stamps, term },
+                    None => Command::StampExtents { stamps },
+                });
             }
             // Again after the put, which can take long enough for leadership
             // to move away and back.

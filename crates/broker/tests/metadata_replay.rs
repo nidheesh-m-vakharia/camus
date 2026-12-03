@@ -9,24 +9,26 @@ use support::*;
 #[test]
 fn a_metadata_write_survives_a_kill_before_its_apply_is_durable() {
     let dir = tempfile::tempdir().unwrap();
-    let mut node = single(dir.path(), Opts::default());
+    // No object store: an upload that publishes an extent is a metadata
+    // write too, and could land in the second timed below.
+    let mut node = single(dir.path(), Opts::default().s3("http://127.0.0.1:9"));
     // A broker records what it reads in metadata in its first seconds. Let
     // those writes land first, so none falls in the second timed below.
+    // The broker writes every key it lacks in one tick, so a set that has
+    // not changed for over a second is the whole set.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while [
-        "reads-stamped",
-        "reads-stamped-objects",
-        "applies-mirror-cuts",
-        "applies-span-stamps",
-    ]
-    .iter()
-    .any(|what| read_key(&node.http, &format!("capability/{what}/1")).is_none())
-    {
+    let mut seen = scan_keys(&node.http, "capability/");
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        let now = scan_keys(&node.http, "capability/");
+        if !now.is_empty() && now == seen {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "capabilities never recorded"
+            "capabilities never settled"
         );
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        seen = now;
     }
     let (code, offset) = produce(&kafka_addr(&node), "kept");
     assert_eq!(code, 0, "produce");

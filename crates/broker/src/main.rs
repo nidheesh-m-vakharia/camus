@@ -937,6 +937,12 @@ fn reads_stamped_objects_key(node: NodeId) -> String {
     format!("capability/reads-stamped-objects/{node}")
 }
 
+/// Metadata key a broker writes once it reads WAL `StampedTermAppends` and
+/// applies metadata `StampExtentsAt` (ADR 0018, phase 3).
+fn reads_stamp_terms_key(node: NodeId) -> String {
+    format!("capability/reads-stamp-terms/{node}")
+}
+
 /// Metadata key a broker writes once it applies `CutMirrors` (ADR 0018,
 /// phase 3). A cut is refused until every metadata member has it.
 fn applies_cuts_key(node: NodeId) -> String {
@@ -965,6 +971,7 @@ async fn gate_stamps(admin: Arc<Admin>) {
         reads_stamped_objects_key(admin.node_id),
         applies_cuts_key(admin.node_id),
         applies_span_stamps_key(admin.node_id),
+        reads_stamp_terms_key(admin.node_id),
     ];
     let clock_on = admin.settings.is_true("clock.stamps");
     let has = |key: String| admin.node.read_local(&key).ok().flatten().is_some();
@@ -1010,6 +1017,11 @@ async fn gate_stamps(admin: Arc<Admin>) {
                 .iter()
                 .all(|member| has(applies_span_stamps_key(*member)));
         kafka::SPAN_STAMPS.store(spans, std::sync::atomic::Ordering::Release);
+        let terms = objects
+            && members
+                .iter()
+                .all(|member| has(reads_stamp_terms_key(*member)));
+        kafka::STAMP_TERMS.store(terms, std::sync::atomic::Ordering::Release);
         let mut stamping = 0;
         for (_, shard) in admin.wal.all() {
             let members = shard.members();
@@ -1023,6 +1035,12 @@ async fn gate_stamps(admin: Arc<Admin>) {
                         .is_some()
                 });
             shard.set_stamping(all_read);
+            shard.set_stamp_terms(
+                all_read
+                    && members
+                        .iter()
+                        .all(|member| has(reads_stamp_terms_key(*member))),
+            );
             stamping += u64::from(all_read && clock_on);
         }
         STAMPING_SHARDS.store(stamping, std::sync::atomic::Ordering::Relaxed);
