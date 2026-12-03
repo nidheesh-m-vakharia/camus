@@ -1078,7 +1078,7 @@ impl Kafka {
     }
 
     /// Topics the consumer-group assignor can place.
-    fn group_topics(&self) -> Vec<TopicMeta> {
+    pub(super) fn group_topics(&self) -> Vec<TopicMeta> {
         self.node
             .scan_local("topic/")
             .unwrap_or_default()

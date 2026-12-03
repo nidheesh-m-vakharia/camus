@@ -58,7 +58,10 @@ mod elect;
 mod epochs;
 mod groups;
 mod scram;
+mod share;
 mod txn;
+
+pub use share::SHARE_GROUPS;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
@@ -2797,6 +2800,12 @@ impl Kafka {
             ApiKey::ConsumerGroupHeartbeat => {
                 self.consumer_group_heartbeat(&header, &mut buf, &caller)
                     .await
+            }
+            ApiKey::ShareGroupHeartbeat => {
+                self.share_group_heartbeat(&header, &mut buf, &caller).await
+            }
+            ApiKey::ShareGroupDescribe => {
+                self.share_group_describe(&header, &mut buf, &caller).await
             }
             _ => unsupported(key, version, header.correlation_id),
         })

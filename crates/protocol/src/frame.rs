@@ -183,6 +183,18 @@ const IMPLEMENTED: &[ImplementedApi] = &[
         min: 0,
         max: 1,
     },
+    // KIP-932 share groups (ADR 0026). Version 0 was early access in 4.0
+    // and was removed in 4.1.
+    ImplementedApi {
+        key: ApiKey::ShareGroupHeartbeat,
+        min: 1,
+        max: 1,
+    },
+    ImplementedApi {
+        key: ApiKey::ShareGroupDescribe,
+        min: 1,
+        max: 1,
+    },
     ImplementedApi {
         key: ApiKey::InitProducerId,
         min: 0,

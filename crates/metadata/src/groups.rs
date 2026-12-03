@@ -222,6 +222,10 @@ pub fn check_commit(
     generation: i32,
     member_id: &str,
 ) -> Result<(), i16> {
+    // Share groups keep no committed offsets (ADR 0026).
+    if stored.is_some_and(|record| record.kind == "share") {
+        return Err(codes::GROUP_ID_NOT_FOUND);
+    }
     if stored.is_some_and(|record| record.kind == "consumer") {
         return check_consumer_commit(stored, generation, member_id);
     }
@@ -281,6 +285,18 @@ fn check_consumer_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_group_takes_no_offset_commit() {
+        let record = GroupRecord {
+            kind: "share".into(),
+            ..GroupRecord::default()
+        };
+        assert_eq!(
+            check_commit(Some(&record), -1, ""),
+            Err(codes::GROUP_ID_NOT_FOUND)
+        );
+    }
 
     #[test]
     fn keys_do_not_collide_across_group_ids() {
