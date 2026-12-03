@@ -449,6 +449,40 @@ pub enum Command {
         /// The cut, in Unix microseconds.
         at: i64,
     },
+    /// [`Command::StampExtents`] with the term its proposer led in when it
+    /// took the stamps (ADR 0018, phase 3). Apply keeps them only when the
+    /// entry is in that term: a proposal that waited out two elections
+    /// lands unstamped. Written only once every member reads it.
+    StampExtentsAt {
+        /// One per extent.
+        stamps: Vec<catalog::ExtentStamp>,
+        /// The term the stamps were taken in.
+        term: u64,
+    },
+}
+
+impl Command {
+    /// This command as it applies in an entry of `entry_term`: a
+    /// [`Command::StampExtentsAt`] keeps its stamps only in its own term,
+    /// in a batch as on its own.
+    pub fn in_term(self, entry_term: u64) -> Command {
+        match self {
+            Command::StampExtentsAt { stamps, term } => Command::StampExtents {
+                stamps: if term == entry_term {
+                    stamps
+                } else {
+                    Vec::new()
+                },
+            },
+            Command::Batch(commands) => Command::Batch(
+                commands
+                    .into_iter()
+                    .map(|command| command.in_term(entry_term))
+                    .collect(),
+            ),
+            command => command,
+        }
+    }
 }
 
 /// State-machine response for [`Command`].
@@ -840,6 +874,34 @@ impl MetadataNode {
 mod command_tests {
     use super::*;
 
+    #[test]
+    fn extent_stamps_keep_only_their_own_term() -> Result<(), String> {
+        let stamp = ExtentStamp {
+            topic: "t".into(),
+            partition: 0,
+            end: 9,
+            object_key: "o".into(),
+            stamps: StampRange { min: 1, max: 2 },
+        };
+        let termed = Command::StampExtentsAt {
+            stamps: vec![stamp.clone()],
+            term: 3,
+        };
+        let stamps = |command: Command| match command {
+            Command::StampExtents { stamps } => Ok(stamps.len()),
+            Command::Batch(mut commands) => match commands.pop() {
+                Some(Command::StampExtents { stamps }) => Ok(stamps.len()),
+                _ => Err("no stamps in the batch".to_string()),
+            },
+            _ => Err("not stamps".to_string()),
+        };
+        assert_eq!(stamps(termed.clone().in_term(3))?, 1);
+        assert_eq!(stamps(termed.clone().in_term(4))?, 0);
+        let batched = Command::Batch(vec![Command::Batch(Vec::new()), termed]);
+        assert_eq!(stamps(batched.in_term(4))?, 0, "inside a batch too");
+        Ok(())
+    }
+
     /// A follower forwards publish notes to the leader as JSON
     /// (`/admin/publish`), so `StampExtents` has to read back from JSON as
     /// it was written, with its stamps.
@@ -957,6 +1019,11 @@ mod command_tests {
             at: 0,
         };
         assert_eq!(first(&at)?, 41);
+        let termed = Command::StampExtentsAt {
+            stamps: Vec::new(),
+            term: 0,
+        };
+        assert_eq!(first(&termed)?, 42);
         Ok(())
     }
 }

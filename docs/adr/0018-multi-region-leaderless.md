@@ -1204,15 +1204,30 @@ Step 2, second part, 2026-11-25: frontier reports.
   - `r2_frontier` only tries the flush lock, so a slow put skips that
     tick.
   - Each shard's frontier has one second to confirm leadership.
-- Known gap. Both the committer and the `r2` flush check leadership
-  before they propose, not as Raft appends the entry. Suppose a
-  proposal waits in openraft's queue on a node while that node loses
-  leadership, another leader reports a frontier, and the node wins
-  again. The entry is then appended in the later term, with a stamp
-  from before that report. That takes two elections while one message
-  sits in the queue. Closing it would need apply itself to check, which
-  changes `StampExtents` and needs a capability gate, so it is left for
-  now.
+- Both the committer and the `r2` flush check leadership before they
+  propose, not as Raft appends the entry. Suppose a proposal waits in
+  openraft's queue across two elections and lands in a later term,
+  with a stamp from before another leader's frontier report. Since
+  2026-11-30, stamps carry their term:
+  - The committer reads the term it leads in, in the same hold of the
+    lock as the clock, and writes `StampedTermAppends` (WAL log position
+    6). A node that does not lead as it reads stamps nothing.
+  - The `r2` flush sends `StampExtentsAt` (metadata log position 42)
+    with its items' term.
+  - Apply keeps the stamps only when the entry is in that term. A
+    proposal appended in a later term applies unstamped, so the
+    frontier holds and a cut refuses rather than misplacing it. In an
+    entry of the same term, the node led from the reading to the
+    append. Any earlier leader's report must then have confirmed its
+    leadership before this node won, so before the reading.
+  - Both are gated by `capability/reads-stamp-terms/{node}`: the WAL
+    variant per shard, over its members, and the metadata variant over
+    every metadata member. Until then the old variants are written.
+  - Tests: the WAL keeps stamps only in their own term, and apply in a
+    later term stamps nothing. Metadata does the same, inside a `Batch`
+    too. Both log positions are pinned.
+  - `metadata_replay` now waits until a broker's capability keys stop
+    changing, not for a fixed list.
 - A source with an unstamped unsealed batch, an unstamped buffered item,
   or no clock reading writes nothing. Its last report stays true, and
   its `W` stops moving. `camus_wal_unstamped_batches_total` shows why.

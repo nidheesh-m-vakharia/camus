@@ -653,6 +653,9 @@ fn apply_command(
             Command::StampExtents { stamps } => catalog::stamp_extents(&read, &stamps),
             Command::CutMirrors { cuts, all } => mirror::cut(&read, &scan, &cuts, all, None),
             Command::StampSpans { stamps } => catalog::stamp_spans(&read, &stamps),
+            // Settled by `Command::in_term` before apply; on its own it
+            // stamps nothing.
+            Command::StampExtentsAt { .. } => catalog::stamp_extents(&read, &[]),
             Command::CutMirrorsAt { cuts, all, at } => {
                 mirror::cut(&read, &scan, &cuts, all, Some(at))
             }
@@ -1166,6 +1169,7 @@ impl RaftStateMachine<TypeConfig> for Arc<RedbMachine> {
                 match entry.payload {
                     EntryPayload::Blank => responses.push(Response::ok(None)),
                     EntryPayload::Normal(command) => {
+                        let command = command.in_term(entry.log_id.leader_id.term);
                         responses.push(apply_command(&mut kv, command)?);
                     }
                     EntryPayload::Membership(mem) => {

@@ -685,7 +685,8 @@ impl Machine {
                 let raw = match entries.get(&head.log_index) {
                     Some(Command::Append(append)) if head.pos == 0 => &append.raw,
                     Some(Command::Appends(appends))
-                    | Some(Command::StampedAppends { appends, .. }) => {
+                    | Some(Command::StampedAppends { appends, .. })
+                    | Some(Command::StampedTermAppends { appends, .. }) => {
                         match appends.get(head.pos as usize) {
                             Some(append) => &append.raw,
                             None => return Err(missing(&head)),
@@ -1024,12 +1025,35 @@ fn batch_offsets(entry: &openraft::Entry<TypeConfig>) -> Vec<u64> {
         EntryPayload::Normal(Command::Appends(batches))
         | EntryPayload::Normal(Command::StampedAppends {
             appends: batches, ..
+        })
+        | EntryPayload::Normal(Command::StampedTermAppends {
+            appends: batches, ..
         }) => batches.len(),
         _ => 0,
     };
     (0..count)
         .filter_map(|pos| crate::log_batch_at(entry, pos).ok().flatten())
         .collect()
+}
+
+/// `StampedTermAppends` as the appends it applies as: with its stamps when
+/// the entry is in the term they were taken in, unstamped otherwise.
+fn in_term(command: Command, entry_term: u64) -> Command {
+    match command {
+        Command::StampedTermAppends {
+            appends,
+            stamps,
+            term,
+        } => Command::StampedAppends {
+            appends,
+            stamps: if term == entry_term {
+                stamps
+            } else {
+                Vec::new()
+            },
+        },
+        command => command,
+    }
 }
 
 fn apply_one(state: &mut State, command: Command, log_index: u64, offsets: &[u64]) -> Response {
@@ -1079,6 +1103,11 @@ fn apply_at(
 ) -> Response {
     match command {
         Command::Appends(batches) => apply_packed(state, batches, &[], log_index, offsets),
+        // Reached only through `in_term`, which settles the stamps; applied
+        // directly, it takes none.
+        Command::StampedTermAppends { appends, .. } => {
+            apply_packed(state, appends, &[], log_index, offsets)
+        }
         Command::StampedAppends { appends, stamps } => {
             apply_packed(state, appends, &stamps, log_index, offsets)
         }
@@ -1382,9 +1411,12 @@ impl RaftStateMachine<TypeConfig> for Arc<Machine> {
                     each: Vec::new(),
                     stamp: None,
                 },
-                EntryPayload::Normal(command) => {
-                    apply_one(&mut state, command, entry.log_id.index, &offsets)
-                }
+                EntryPayload::Normal(command) => apply_one(
+                    &mut state,
+                    in_term(command, entry.log_id.leader_id.term),
+                    entry.log_id.index,
+                    &offsets,
+                ),
                 EntryPayload::Membership(membership) => {
                     membership_changed = true;
                     state.membership = Some(StoredMembership::new(Some(entry.log_id), membership));
@@ -2031,6 +2063,35 @@ mod tests {
             .remove([7; 16], 2, 1)
             .ok_or("sealed the unstamped batch")?;
         assert_eq!(heads.stamp_frontier(900), Some(500));
+        Ok(())
+    }
+
+    #[test]
+    fn stamps_apply_only_in_the_term_they_were_taken_in() -> Result<(), String> {
+        let append = || match txn_append(false, 4, 0, 1)? {
+            Command::Append(append) => Ok(append),
+            _ => Err("not an append".to_string()),
+        };
+        let termed = |term| -> Result<Command, String> {
+            Ok(Command::StampedTermAppends {
+                appends: vec![append()?],
+                stamps: vec![Some(500)],
+                term,
+            })
+        };
+        let stamps_of = |command: Command| match command {
+            Command::StampedAppends { stamps, .. } => Ok(stamps),
+            _ => Err("not stamped appends".to_string()),
+        };
+        assert_eq!(stamps_of(in_term(termed(3)?, 3))?, vec![Some(500)]);
+        assert_eq!(
+            stamps_of(in_term(termed(3)?, 5))?,
+            Vec::<Option<i64>>::new(),
+            "appended in a later term: unstamped"
+        );
+        let mut state = State::default();
+        let done = apply_one(&mut state, in_term(termed(3)?, 5), 1, &[0]);
+        assert_eq!(done.each.first().map(|each| each.stamp), Some(None));
         Ok(())
     }
 

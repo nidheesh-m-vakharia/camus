@@ -128,6 +128,9 @@ fn batch_slices(entry: &openraft::Entry<TypeConfig>) -> Vec<&[u8]> {
         EntryPayload::Normal(Command::Appends(batches))
         | EntryPayload::Normal(Command::StampedAppends {
             appends: batches, ..
+        })
+        | EntryPayload::Normal(Command::StampedTermAppends {
+            appends: batches, ..
         }) => batches.iter().map(|batch| batch.raw.as_ref()).collect(),
         _ => Vec::new(),
     }
@@ -138,6 +141,9 @@ fn clear_batches(entry: &mut openraft::Entry<TypeConfig>) {
         EntryPayload::Normal(Command::Append(batch)) => batch.raw.clear(),
         EntryPayload::Normal(Command::Appends(batches))
         | EntryPayload::Normal(Command::StampedAppends {
+            appends: batches, ..
+        })
+        | EntryPayload::Normal(Command::StampedTermAppends {
             appends: batches, ..
         }) => {
             for batch in batches {
@@ -158,6 +164,9 @@ fn fill_batches(entry: &mut openraft::Entry<TypeConfig>, raws: Vec<Vec<u8>>) {
         }
         EntryPayload::Normal(Command::Appends(batches))
         | EntryPayload::Normal(Command::StampedAppends {
+            appends: batches, ..
+        })
+        | EntryPayload::Normal(Command::StampedTermAppends {
             appends: batches, ..
         }) => {
             for batch in batches {
@@ -263,6 +272,20 @@ pub enum Command {
         appends: Vec<Append>,
         /// Each batch's stamp, `None` where the leader had no reading.
         stamps: Vec<Option<i64>>,
+    },
+    /// `StampedAppends` with the term the leader led in when it took the
+    /// stamps (ADR 0018, phase 3). Apply keeps them only when the entry is
+    /// in that same term: a proposal that waited out two elections and was
+    /// appended in a later term applies unstamped, since another leader may
+    /// have reported a frontier above its stamps in between. Written only
+    /// once every member reads it.
+    StampedTermAppends {
+        /// The batches, as in `Appends`.
+        appends: Vec<Append>,
+        /// Each batch's stamp.
+        stamps: Vec<Option<i64>>,
+        /// The term the stamps were taken in.
+        term: u64,
     },
 }
 
@@ -370,6 +393,9 @@ pub struct Shard {
     /// Stamps of entries proposed and not yet applied here. Shared with the
     /// commit loop.
     proposed: Proposals,
+    /// Whether every member reads `StampedTermAppends`. Off until the owner
+    /// says so; shared with the commit loop.
+    stamp_terms: Arc<AtomicBool>,
 }
 
 /// The stamps of entries the committer has proposed and not yet seen
@@ -507,6 +533,7 @@ async fn commit_loop(
     clock: Arc<std::sync::OnceLock<Arc<dyn camus_raft::clock::Clock>>>,
     stamping: Arc<AtomicBool>,
     proposed: Proposals,
+    stamp_terms: Arc<AtomicBool>,
 ) {
     // Test hook: the entry is already committed. Holding the ack lets a
     // produce time out and still leave the record in the log.
@@ -567,11 +594,23 @@ async fn commit_loop(
         // so a batch's stamp is no older than its wait in the queue. The
         // entry counts toward the frontier until its result is in.
         let mut stamp = None;
+        let mut term = None;
         let proposal = Proposed::take(&proposed, || {
             stamp = clock
                 .get()
                 .filter(|_| stamping.load(Ordering::Acquire))
                 .map(|clock| clock.now().map(|now| now.latest_us));
+            // The term this node leads in as it reads the clock. Apply keeps
+            // the stamps only if the entry lands in that term; a node that
+            // does not lead now stamps nothing.
+            if stamp_terms.load(Ordering::Acquire) {
+                let metrics = raft.metrics().borrow().clone();
+                if metrics.current_leader == Some(metrics.id) {
+                    term = Some(metrics.current_term);
+                } else if let Some(reading) = stamp.as_mut() {
+                    *reading = None;
+                }
+            }
             stamp.flatten()
         });
         if let Some(reading) = &stamp {
@@ -584,7 +623,13 @@ async fn commit_loop(
         }
         let stamp = stamp.flatten();
         // Unstamped entries stay the ones every release reads.
-        let command = if stamp.is_some() {
+        let command = if let (Some(_), Some(term)) = (stamp, term) {
+            Command::StampedTermAppends {
+                stamps: vec![stamp; appends.len()],
+                appends,
+                term,
+            }
+        } else if stamp.is_some() {
             Command::StampedAppends {
                 stamps: vec![stamp; appends.len()],
                 appends,
@@ -850,6 +895,7 @@ impl Shard {
         let clock = Arc::new(std::sync::OnceLock::new());
         let stamping = Arc::new(AtomicBool::new(false));
         let proposed = Proposals::default();
+        let stamp_terms = Arc::new(AtomicBool::new(false));
         tokio::spawn(commit_loop(
             raft.clone(),
             storage_failed.clone(),
@@ -857,6 +903,7 @@ impl Shard {
             Arc::clone(&clock),
             Arc::clone(&stamping),
             Arc::clone(&proposed),
+            Arc::clone(&stamp_terms),
         ));
         Ok(Self {
             raft,
@@ -870,6 +917,7 @@ impl Shard {
             clock,
             stamping,
             proposed,
+            stamp_terms,
         })
     }
 
@@ -1040,6 +1088,12 @@ impl Shard {
     /// would stop replicating at the first one.
     pub fn set_stamping(&self, on: bool) {
         self.stamping.store(on, Ordering::Release);
+    }
+
+    /// Write stamps with their term, in `StampedTermAppends`, or not. The
+    /// owner turns this on only while every member reads that variant.
+    pub fn set_stamp_terms(&self, on: bool) {
+        self.stamp_terms.store(on, Ordering::Release);
     }
 
     /// This shard's frontier (ADR 0018, phase 3): a stamp such that every
@@ -1938,6 +1992,20 @@ mod tests {
         set(2_900, 3_000)?;
         shard.set_stamping(false);
         assert_eq!(shard.frontier().await, None, "not stamping");
+        Ok(())
+    }
+
+    #[test]
+    fn stamped_term_appends_keep_their_log_position() -> anyhow::Result<()> {
+        let command = Command::StampedTermAppends {
+            appends: vec![append_of(b"x")],
+            stamps: vec![Some(7)],
+            term: 4,
+        };
+        let bytes = camus_raft::codec::encode(&command)?;
+        assert_eq!(bytes.first(), Some(&6));
+        let back: Command = camus_raft::codec::decode(&bytes)?;
+        assert_eq!(back, command);
         Ok(())
     }
 
