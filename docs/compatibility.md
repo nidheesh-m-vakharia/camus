@@ -136,8 +136,17 @@ generation and each assignment is committed through the metadata group
 before members hear of it, and an offset commit is checked against the
 stored generation when it is applied, so a failover keeps the generation
 and an old generation cannot commit. `FindCoordinator` serves groups and
-transactions. Share groups answer `INVALID_REQUEST` (42); ADR 0026 (proposed)
-plans KIP-932 share groups with their state in the WAL shard.
+transactions. KIP-932 share groups (ADR 0026, accepted) are built in steps.
+Membership is in: `ShareGroupHeartbeat` v1 and `ShareGroupDescribe` v1, with
+share groups in `ListGroups` and `DeleteGroups`. Members are spread over a
+topic's partitions, and share one when there are more members than
+partitions, with Kafka's defaults for the session timeout (45 s),
+heartbeat interval (5 s), and group size (200). Camus's spread is not
+always Kafka's exact placement; clients do not depend on it. A share
+consumer finds its coordinator with key type 0; key type 2 still answers
+`INVALID_REQUEST`, as Camus has no share coordinator. `ShareFetch`,
+`ShareAcknowledge`, and the share offset APIs are not served yet, so a
+share consumer joins and is described, but reads nothing.
 `ConsumerGroupHeartbeat` (KIP-848) versions 0–1 are implemented. The
 broker's default assignor is `uniform`, sticky like Kafka's `UniformAssignor`
 (members keep their partitions up to a fair share and only the rest move),
@@ -389,6 +398,8 @@ acceptance test. `-` means not run.
 | ListTransactions | 66 | 5 | 0-2 | implemented | pass | - | pass |
 | AllocateProducerIds | 67 | | broker-internal | unimplemented | - | - | - |
 | ConsumerGroupHeartbeat | 68 | 3 | 0-1 | implemented | pass | pass | pass |
+| ShareGroupHeartbeat | 76 | 3 | 1 | implemented (ADR 0026 step 1) | pass | - | - |
+| ShareGroupDescribe | 77 | 3 | 1 | implemented (ADR 0026 step 1) | pass | - | - |
 | ConsumerGroupDescribe | 69 | 3 | 0-1 | implemented | pass | - | - |
 | GetTelemetrySubscriptions | 71 | | not planned | unimplemented | - | - | - |
 | PushTelemetry | 72 | | not planned | unimplemented | - | - | - |

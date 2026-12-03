@@ -25,8 +25,10 @@ use camus_metadata::groups::{GroupRecord, MemberRecord};
 use tokio::sync::oneshot;
 
 mod consumer;
+mod share;
 
 pub use consumer::{ConsumerHeartbeat, ConsumerHeartbeatResponse, TopicMeta};
+pub use share::{ShareHeartbeat, ShareHeartbeatResponse};
 
 /// Kafka error codes the coordinator answers with.
 pub mod codes {
@@ -79,6 +81,12 @@ pub struct Config {
     pub consumer_session_timeout: Duration,
     /// `group.consumer.heartbeat.interval.ms`.
     pub consumer_heartbeat_interval: Duration,
+    /// `group.share.session.timeout.ms`.
+    pub share_session_timeout: Duration,
+    /// `group.share.heartbeat.interval.ms`.
+    pub share_heartbeat_interval: Duration,
+    /// `group.share.max.size`.
+    pub share_max_size: usize,
 }
 
 impl Default for Config {
@@ -91,6 +99,9 @@ impl Default for Config {
             new_member_join_timeout: Duration::from_millis(300_000),
             consumer_session_timeout: Duration::from_millis(45_000),
             consumer_heartbeat_interval: Duration::from_millis(5_000),
+            share_session_timeout: Duration::from_millis(45_000),
+            share_heartbeat_interval: Duration::from_millis(5_000),
+            share_max_size: 200,
         }
     }
 }
@@ -327,6 +338,8 @@ struct Group {
     next_order: u64,
     /// KIP-848 group. Classic groups leave this false.
     consumer: bool,
+    /// KIP-932 share group (ADR 0026).
+    share: bool,
     /// Target assignment at `generation`: member, topic id, partitions.
     target: BTreeMap<String, BTreeMap<String, Vec<i32>>>,
     /// Topic name to `(topic id, partitions)`, refreshed on each heartbeat.
@@ -350,6 +363,7 @@ impl Group {
             saving: false,
             next_order: 0,
             consumer: false,
+            share: false,
             target: BTreeMap::new(),
             topic_cache: BTreeMap::new(),
         }
@@ -386,7 +400,17 @@ impl Group {
         }
         group.next_order = group.members.len() as u64;
         group.consumer = record.kind == "consumer";
+        group.share = record.kind == "share";
         group.target = record.target.clone();
+        if group.share {
+            group.state = if group.members.is_empty() {
+                State::Empty
+            } else {
+                State::Stable
+            };
+            group.protocol_type = Some("share".into());
+            return group;
+        }
         if group.consumer {
             group.state = if group.members.is_empty() {
                 State::Empty
@@ -432,6 +456,8 @@ impl Group {
                 .collect(),
             kind: if self.consumer {
                 "consumer".into()
+            } else if self.share {
+                "share".into()
             } else {
                 String::new()
             },
@@ -713,7 +739,7 @@ impl Coordinator {
         let mut groups = self.groups.lock().expect("groups");
         if groups
             .get(&request.group)
-            .is_some_and(|group| group.consumer)
+            .is_some_and(|group| group.consumer || group.share)
         {
             return Reply::Now(JoinResponse::error(
                 codes::INCONSISTENT_GROUP_PROTOCOL,
@@ -1249,7 +1275,7 @@ impl Coordinator {
         let Some(group) = groups.get_mut(id) else {
             return Reply::Now(SyncResponse::error(codes::UNKNOWN_MEMBER_ID));
         };
-        if group.consumer {
+        if group.consumer || group.share {
             return Reply::Now(SyncResponse::error(codes::INCONSISTENT_GROUP_PROTOCOL));
         }
         if group.state == State::Dead {
@@ -1371,7 +1397,7 @@ impl Coordinator {
         let Some(group) = groups.get_mut(id) else {
             return codes::UNKNOWN_MEMBER_ID;
         };
-        if group.consumer {
+        if group.consumer || group.share {
             return codes::INCONSISTENT_GROUP_PROTOCOL;
         }
         if group.state == State::Dead {
@@ -1404,7 +1430,7 @@ impl Coordinator {
         let Some(group) = groups.get_mut(id) else {
             return Err(codes::UNKNOWN_MEMBER_ID);
         };
-        if group.consumer {
+        if group.consumer || group.share {
             return Err(codes::INCONSISTENT_GROUP_PROTOCOL);
         }
         if group.state == State::Dead {
@@ -1481,6 +1507,17 @@ impl Coordinator {
             let mut groups = self.groups.lock().expect("groups");
             for (id, group) in groups.iter_mut() {
                 if group.state == State::Dead {
+                    continue;
+                }
+                if group.share {
+                    let revert = group.record();
+                    if share::expire(group, &[], now) {
+                        afters.push(After::SaveConsumer {
+                            group: id.clone(),
+                            record: group.record(),
+                            revert,
+                        });
+                    }
                     continue;
                 }
                 if group.consumer {
@@ -1598,6 +1635,10 @@ impl Coordinator {
         if group.state == State::Dead {
             return codes::COORDINATOR_NOT_AVAILABLE;
         }
+        // Share groups keep no committed offsets (ADR 0026).
+        if group.share {
+            return codes::GROUP_ID_NOT_FOUND;
+        }
         if group.consumer {
             if generation < 0 && group.members.is_empty() {
                 return codes::NONE;
@@ -1645,6 +1686,8 @@ impl Coordinator {
                 protocol_type: group.protocol_type.clone().unwrap_or_default(),
                 group_type: if group.consumer {
                     "consumer".into()
+                } else if group.share {
+                    "share".into()
                 } else {
                     "classic".into()
                 },
@@ -1687,7 +1730,8 @@ impl Coordinator {
 
     pub fn describe(&self, id: &str) -> Option<Described> {
         let groups = self.groups.lock().expect("groups");
-        let group = groups.get(id)?;
+        // A share group is not one `DescribeGroups` describes.
+        let group = groups.get(id).filter(|group| !group.share)?;
         let stable = group.state == State::Stable;
         let mut members: Vec<&Member> = group.members.values().collect();
         members.sort_by_key(|member| member.join_order);
@@ -1811,6 +1855,96 @@ impl Coordinator {
             }
         }
         outcome.response
+    }
+
+    /// A `ShareGroupHeartbeat` (ADR 0026): join, heartbeat, or leave a
+    /// share group. A change is stored before the response is sent; a
+    /// failed save puts the group back and answers with its error.
+    pub async fn share_heartbeat(
+        self: &Arc<Self>,
+        request: ShareHeartbeat,
+        topics: &[TopicMeta],
+        now: Instant,
+    ) -> ShareHeartbeatResponse {
+        let outcome = {
+            let mut groups = self
+                .groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            share::apply(&mut groups, &self.config, &request, topics, now)
+        };
+        let Some(record) = outcome.save else {
+            return outcome.response;
+        };
+        let generation = record.generation;
+        if let Err(code) = self.store.save(request.group.clone(), record).await {
+            let mut groups = self
+                .groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match outcome.restore {
+                consumer::Restore::Keep => {}
+                consumer::Restore::Remove => {
+                    groups.remove(&request.group);
+                }
+                consumer::Restore::Record(revert) => {
+                    if groups
+                        .get(&request.group)
+                        .is_some_and(|group| group.generation == generation)
+                    {
+                        let cache = groups
+                            .get(&request.group)
+                            .map(|group| group.topic_cache.clone())
+                            .unwrap_or_default();
+                        let mut restored = Group::from_record(revert, now);
+                        restored.topic_cache = cache;
+                        groups.insert(request.group.clone(), restored);
+                    }
+                }
+            }
+            return ShareHeartbeatResponse {
+                error: code,
+                message: None,
+                member_id: request.member_id,
+                member_epoch: -1,
+                heartbeat_interval_ms: 0,
+                assignment: None,
+            };
+        }
+        outcome.response
+    }
+
+    /// A share group's state for `ShareGroupDescribe`, in the shape a
+    /// KIP-848 group has. `None` when the group is unknown or not a share
+    /// group.
+    pub fn describe_share(&self, id: &str) -> Option<ConsumerDescribed> {
+        let groups = self
+            .groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let group = groups.get(id)?;
+        if !group.share {
+            return None;
+        }
+        let mut members: Vec<&Member> = group.members.values().collect();
+        members.sort_by_key(|member| member.join_order);
+        Some(ConsumerDescribed {
+            state_label: group.state.name().to_string(),
+            group_epoch: group.generation,
+            assignment_epoch: group.generation,
+            assignor: "simple".into(),
+            members: members
+                .into_iter()
+                .map(|member| {
+                    let target = group
+                        .target
+                        .get(&member.record.member_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    (member.record.clone(), target)
+                })
+                .collect(),
+        })
     }
 
     /// Track a group that only has offsets, so it lists and describes.

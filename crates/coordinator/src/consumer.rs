@@ -126,6 +126,10 @@ pub(super) fn apply(
         request.member_id.clone()
     };
     if let Some(group) = groups.get(&request.group) {
+        // A share group is never converted, empty or not, as in Kafka.
+        if group.share {
+            return done(fail(codes::GROUP_ID_NOT_FOUND, &request.member_id));
+        }
         if !group.consumer && !group.members.is_empty() {
             return done(fail(codes::INCONSISTENT_GROUP_PROTOCOL, &request.member_id));
         }
@@ -146,6 +150,7 @@ pub(super) fn apply(
         group
     });
     group.consumer = true;
+    group.share = false;
     group.protocol_type = Some("consumer".into());
     if group.state == State::Dead {
         group.state = State::Empty;

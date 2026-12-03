@@ -2046,3 +2046,64 @@ fn debezium_postgres_exactly_once() -> Res<()> {
     assert_eq!(created(&events, "email", "grace@example.com"), 1);
     Ok(())
 }
+
+/// ADR 0026 step 1 with Kafka's own tools: two console share consumers
+/// join one share group, `kafka-share-groups.sh` lists them as members,
+/// and once they are gone their sessions expire and the group is empty.
+#[test]
+fn share_consumers_join_and_show_in_kafka_share_groups() -> Res {
+    if !enabled() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (_node, bootstrap) = broker(dir.path());
+    let describe = |flag: &str| {
+        tool(
+            "kafka-share-groups.sh",
+            &[
+                "--bootstrap-server",
+                &bootstrap,
+                "--describe",
+                "--group",
+                "workers",
+                flag,
+            ],
+            None,
+            true,
+        )
+    };
+    let rows = |out: &str| {
+        out.lines()
+            .filter(|line| line.starts_with("workers"))
+            .count()
+    };
+    let consumers: Vec<Background> = (0..2)
+        .map(|at| {
+            Background::start(
+                "kafka-console-share-consumer.sh",
+                &[
+                    "--bootstrap-server",
+                    &bootstrap,
+                    "--topic",
+                    support::TOPIC,
+                    "--group",
+                    "workers",
+                ],
+                dir.path(),
+                &format!("share-consumer-{at}"),
+            )
+        })
+        .collect();
+    wait_until("two share group members", Duration::from_secs(60), || {
+        Ok(rows(&describe("--members")) == 2)
+    })?;
+    let state = describe("--state");
+    if !state.contains("Stable") {
+        return Err(format!("the group is not Stable: {state}").into());
+    }
+    drop(consumers);
+    // Killed, not closed: their sessions run out after 45 seconds.
+    wait_until("the members to expire", Duration::from_secs(90), || {
+        Ok(describe("--state").contains("Empty"))
+    })
+}

@@ -45,6 +45,7 @@ mod retention;
 mod sasl;
 mod scram_mtls;
 mod shards;
+mod share_groups;
 mod stress;
 mod tail_latency;
 mod throughput;

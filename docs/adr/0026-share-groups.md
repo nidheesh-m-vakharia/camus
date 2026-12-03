@@ -209,3 +209,73 @@ What this settles:
   - No support was found in KafkaJS.
   - The interop matrix therefore starts with the Java client and the
     4.4.0 tools, and adds librdkafka's preview once step 2 lands.
+
+Step 1, 2026-12-03: membership and admin.
+
+- `ShareGroupHeartbeat` v1 and `ShareGroupDescribe` v1, on the metadata
+  leader's coordinator, beside KIP-848.
+- A share group is a group record with `kind: "share"`. A member joins at
+  epoch 0 with its client-generated id and its topics, heartbeats at its
+  epoch, and leaves at epoch -1.
+  - A stale epoch is `FENCED_MEMBER_EPOCH`, and an unknown member
+    `UNKNOWN_MEMBER_ID`.
+  - A missing group past epoch 0, a leave included, is
+    `GROUP_ID_NOT_FOUND`. An empty member id or rack id is
+    `INVALID_REQUEST`.
+  - Group ids are not shared between kinds, as in Kafka. A group id held
+    by any other kind of group is `GROUP_ID_NOT_FOUND`, even an empty
+    one or one that only holds offsets. A `ConsumerGroupHeartbeat` for a
+    share group, empty or not, is `GROUP_ID_NOT_FOUND` too.
+  - Classic `JoinGroup`, `SyncGroup`, `Heartbeat`, and `LeaveGroup` for a
+    share group get `INCONSISTENT_GROUP_PROTOCOL`. `DescribeGroups`
+    treats a share group as not a classic group. `OffsetCommit` is
+    refused with `GROUP_ID_NOT_FOUND`, both live and in the metadata
+    group's own check, because share groups keep no committed offsets.
+- Assignment, ADR 0026's simple rule: a topic's partitions are spread
+  over its subscribers in member id order, and with more members than
+  partitions each member takes one, so partitions are shared.
+  - The group epoch moves when members, subscriptions, or the target
+    change, and every member takes the new target at once. Nothing is
+    revoked first, because a share-partition may be read by several
+    members.
+  - The record is stored before any member hears of a change. A failed
+    save puts the group back as it was before that heartbeat.
+  - The target is computed over every topic, not only those the calling
+    member may describe. Otherwise members with different rights would
+    move the epoch back and forth. Each member's subscribed topics are
+    still checked for `DESCRIBE`. The group's topic cache is replaced on
+    each heartbeat, so deleted topics leave it.
+- Kafka's defaults:
+  - `group.share.session.timeout.ms` 45 s, with silent members expired
+    by the coordinator's tick;
+  - `group.share.heartbeat.interval.ms` 5 s;
+  - `group.share.max.size` 200.
+- `ListGroups` reports type and protocol type `share`. `DeleteGroups`
+  deletes an empty share group.
+- A coordinator on an older release would load a share group's record
+  as a classic group. So heartbeats answer `COORDINATOR_NOT_AVAILABLE`,
+  which clients retry, until every metadata member has written
+  `capability/serves-share-groups/{node}`.
+- Tests:
+  - Coordinator:
+    - three members share one partition;
+    - two split four, a stale epoch is fenced, and an unknown member is
+      refused;
+    - leaving and expiry move partitions;
+    - a failed save undoes a join;
+    - a consumer group's id is refused;
+    - classic `Heartbeat`, `LeaveGroup`, and commits on a share group are
+      refused and change nothing, and `DescribeGroups` does not describe
+      it;
+    - an empty share group does not become a consumer group;
+    - an offsets-only classic group does not become a share group;
+    - missing groups and an empty rack id get Kafka's codes;
+    - the metadata group refuses a commit for a share group.
+  - Broker, `share_groups`: two members join on the wire, describe,
+    list under the `share` type filter, leave, and the group is deleted.
+  - Ecosystem (`CAMUS_ECOSYSTEM=1`): two `kafka-console-share-consumer.sh`
+    processes join. `kafka-share-groups.sh --describe --members` lists
+    both, the group is `Stable`, and once they are killed their sessions
+    expire and it is `Empty`.
+  - The Java client did not need `share.version` in `ApiVersions` to
+    join. Step 2 rechecks this for fetching.
