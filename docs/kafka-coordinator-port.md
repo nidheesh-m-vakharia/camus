@@ -221,8 +221,8 @@ Kafka:
 | `testPendingMemberBatchLeaveGroup` | not ported: bookkeeping of `ClassicGroup`; behavior covered by the pending-member ports |
 | `testJoinedMemberPendingMemberBatchLeaveGroup` | not ported: bookkeeping of `ClassicGroup`; behavior covered by the pending-member ports |
 | `testJoinedMemberPendingMemberBatchLeaveGroupWithUnknownMember` | ported |
-| `testClassicGroupDelete` | not ported: checks the delete records; deletion is covered by `broker/tests/group_failover.rs` |
-| `testClassicGroupMaybeDelete` | not ported: checks the delete records; deletion is covered by `broker/tests/group_failover.rs` |
+| `testClassicGroupDelete` | not ported: checks the delete records; deletion is covered by `broker/tests/it/group_failover.rs` |
+| `testClassicGroupMaybeDelete` | not ported: checks the delete records; deletion is covered by `broker/tests/it/group_failover.rs` |
 | `testClassicGroupJoinWithEmptyConsumerGroup` | not ported: conversion between classic and KIP-848 groups; KIP-848 is not built |
 | `testClassicGroupOnUnloadedEmptyAndPreparingRebalance` | not ported: checks Kafka records, replay, metrics, or log appends; storage here is the metadata Raft group, covered by its own tests |
 | `testClassicGroupOnUnloadedCompletingRebalance` | not ported: checks Kafka records, replay, metrics, or log appends; storage here is the metadata Raft group, covered by its own tests |

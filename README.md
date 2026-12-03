@@ -262,12 +262,12 @@ docker compose up -d minio create-bucket
 CAMUS_MINIO=1 cargo nextest run -p camus-storage --test minio
 ```
 
-`cargo test -p camus-broker --test cluster` starts three processes, commits
+`cargo test -p camus-broker --test it cluster::` starts three processes, commits
 a metadata write, kills the leader, and checks that a new write commits.
 MinIO is built from `deploy/minio` because current community images are no
 longer published. Tests that need a bucket skip unless `CAMUS_MINIO=1`.
 
-`CAMUS_ECOSYSTEM=1 cargo test -p camus-broker --test ecosystem -- --test-threads=1`
+`CAMUS_ECOSYSTEM=1 cargo test -p camus-broker --test it ecosystem:: -- --test-threads=1`
 runs the Apache Kafka 4.4.0 CLI tools, Kafka Connect, Kafka Streams with
 `exactly_once_v2`, MirrorMaker 2 from a real Kafka broker, KafkaJS,
 confluent-kafka-go, and confluent-kafka-dotnet against Camus. It downloads

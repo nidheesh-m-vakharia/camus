@@ -486,7 +486,7 @@ Phase 1, first part: links and read-only mirrors. Copying is not built.
   the commands at log positions 29 to 31, after `Batch` at 28.
 - `link list` reads the local broker's applied metadata, so a link just
   added through another broker can be missing for one commit.
-- `crates/broker/tests/mirror.rs` is the end-to-end test. Only one path
+- `crates/broker/tests/it/mirror.rs` is the end-to-end test. Only one path
   has no test: forwarding a link command from a broker that does not lead
   metadata. It uses the same leader lookup as `metadata_write`.
 
@@ -531,7 +531,7 @@ Phase 1, second part: reading the source.
   source's partition count and topic id in `mirror_of`, and a new id of
   its own. It returns 404 for an unknown link or source topic, and 409
   when the topic already exists here.
-- `crates/broker/tests/mirror.rs` has a MinIO test,
+- `crates/broker/tests/it/mirror.rs` has a MinIO test,
   `a_mirror_is_created_from_the_source_snapshot`. It runs two brokers,
   each under its own key prefix in one bucket, and checks three things:
   that a link with a wrong secret is refused, that the link is added once
@@ -608,7 +608,7 @@ Phase 1, third part: the copier.
   voter must run this release before a mirror is created. A voter on the
   part-one release cannot decode it.
 - The acceptance test is `a_mirror_copies_the_source_and_outlives_it` in
-  `crates/broker/tests/mirror.rs`, run with MinIO:
+  `crates/broker/tests/it/mirror.rs`, run with MinIO:
   1. A three-broker source produces 40 records, and a destination mirrors
      them.
   2. The mirror serves the same records at the same offsets.
@@ -1092,7 +1092,7 @@ told to.
     retried counts again.
 - `r2` produce is not stamped yet. A stamp there has nowhere to go until
   footer v2 holds it, so it comes with step 2.
-- `crates/broker/tests/clock_stamps.rs`:
+- `crates/broker/tests/it/clock_stamps.rs`:
   - With the setting on, once the shard is stamping, five batches count
     exactly five between stamped and unstamped. Which count they land in
     depends on the host's clock.

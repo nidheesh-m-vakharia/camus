@@ -7,7 +7,7 @@
 #   CAMUS_BENCH_SSH="-i bench.pem" \
 #   CAMUS_BENCH_RESET=scripts/bench-reset-ssh.sh \
 #   CAMUS_BENCH_CLUSTER=1=10.0.0.11:9092=10.0.0.11:9100,... \
-#   cargo test --release -p camus-broker --test latency -- --ignored --nocapture
+#   cargo test --release -p camus-broker --test it latency:: -- --ignored --nocapture
 #
 # Each host needs `~/camus-broker` and a writable `/data`. Every `CAMUS_*`
 # variable of this shell except `CAMUS_BENCH_*` is passed to the brokers, so

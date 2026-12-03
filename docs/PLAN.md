@@ -119,7 +119,7 @@ Added 2026-11-05, after Phase 2. Kafka's write path is one sequential
 append of the client's bytes, with batching and zero-copy reads. Camus's
 `wal` path still has stages that cost more than the quorum fsync it is
 built around. This track removes them before Phase 3 adds more load. Each
-step lands with `broker/tests/throughput.rs` numbers before and after.
+step lands with `broker/tests/it/throughput.rs` numbers before and after.
 
 The fsync before each ack is not on the list. ADR 0005 chose it; it is the
 latency floor, not overhead.
@@ -134,7 +134,7 @@ Baseline, three brokers on one laptop SSD, 16 × 1 KiB records per batch:
 
 Steps, in order:
 
-1. **Throughput benchmark.** Done. `broker/tests/throughput.rs`, with fsync
+1. **Throughput benchmark.** Done. `broker/tests/it/throughput.rs`, with fsync
    and byte counters on the shard log (`wal_log_*` in `/admin/metrics`).
 2. **Group commit.** Done. A committer task packs batches that arrive
    while an entry commits into the next entry (up to 1 MiB). A second entry

@@ -67,14 +67,14 @@ Done 2026-11-05. Each acceptance item and its test:
 
 | Item | Test |
 | --- | --- |
-| `wal` latency next to `r2` | `broker/tests/latency.rs` (ignored; numbers in ADR 0005) |
-| Kill leader, kill a follower | `broker/tests/wal_cluster.rs`, `wal/src/lib.rs` |
-| Kill a majority, `truncate-to-sealed` | `broker/tests/wal_majority.rs` |
-| R2 delay, 5xx, outage; throttle; catch up | `broker/tests/wal_faults.rs` (`slow_and_failing_r2…`, `r2_outage_throttles…`) |
+| `wal` latency next to `r2` | `broker/tests/it/latency.rs` (ignored; numbers in ADR 0005) |
+| Kill leader, kill a follower | `broker/tests/it/wal_cluster.rs`, `wal/src/lib.rs` |
+| Kill a majority, `truncate-to-sealed` | `broker/tests/it/wal_majority.rs` |
+| R2 delay, 5xx, outage; throttle; catch up | `broker/tests/it/wal_faults.rs` (`slow_and_failing_r2…`, `r2_outage_throttles…`) |
 | Disk limit throttles, ENOSPC is `KAFKA_STORAGE_ERROR` | `wal_faults.rs` (`r2_outage_throttles…`, `full_wal_disk…`) |
 | Restart resumes upload without duplicate extents | `wal_faults.rs` (`crash_after_publish…`) |
 
-The real-client suites (`broker/tests/sasl.rs`) run on `wal` topics now
+The real-client suites (`broker/tests/it/sasl.rs`) run on `wal` topics now
 that it is the default. The p99 target is not shown on the laptop the
 benchmark ran on; ADR 0005 says why and what run would settle it.
 
@@ -93,11 +93,11 @@ Status 2026-11-06: classic groups and KIP-848 `ConsumerGroupHeartbeat` are done.
 
 | Item | Status | Test |
 | --- | --- | --- |
-| Three clients rebalance, commit, restart, keep offsets | done | `broker/tests/groups.rs` |
-| Coordinator failover does not split-brain the group | done | `broker/tests/group_failover.rs` |
-| List, describe, delete | done | `broker/tests/group_failover.rs` |
+| Three clients rebalance, commit, restart, keep offsets | done | `broker/tests/it/groups.rs` |
+| Coordinator failover does not split-brain the group | done | `broker/tests/it/group_failover.rs` |
+| List, describe, delete | done | `broker/tests/it/group_failover.rs` |
 | Cases ported from the 4.4.0 group coordinator tests | done | `coordinator/src/tests.rs`; `docs/kafka-coordinator-port.md` maps all 183 classic cases (101 ported, the rest with reasons) |
-| KIP-848 `ConsumerGroupHeartbeat` | done | `coordinator/src/consumer.rs`; `broker/tests/groups.rs` (`java_consumer_group_commits_and_resumes`) |
+| KIP-848 `ConsumerGroupHeartbeat` | done | `coordinator/src/consumer.rs`; `broker/tests/it/groups.rs` (`java_consumer_group_commits_and_resumes`) |
 
 ### Phase 4 — Idempotence and admin
 

@@ -99,7 +99,7 @@ calls `POST /admin/truncate-to-sealed` on one surviving shard voter.
   metadata quorum that replica is current within a heartbeat; the command
   does not yet wait for a linearizable read.
 
-`crates/broker/tests/wal_majority.rs` is the acceptance test: two
+`crates/broker/tests/it/wal_majority.rs` is the acceptance test: two
 acknowledged, unsealed offsets survive the loss of two of three voters as
 long as the partition is offline, and are gone only after the command.
 

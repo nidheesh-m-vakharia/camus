@@ -83,7 +83,7 @@ it had not read on the source.
 
 ## As built
 
-`crates/broker/tests/ecosystem.rs` runs
+`crates/broker/tests/it/ecosystem.rs` runs
 `mirror_maker_copies_from_apache_kafka`,
 `mirror_maker_copies_from_camus_to_camus`, and
 `mirror_maker_copies_from_camus_to_apache_kafka` in the nightly

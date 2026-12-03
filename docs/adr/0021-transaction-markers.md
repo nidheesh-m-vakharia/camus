@@ -108,7 +108,7 @@ added to the WAL, the objects, or `EndTxn`.
 
 ## Tests
 
-- `crates/broker/tests/ecosystem.rs`
+- `crates/broker/tests/it/ecosystem.rs`
   `clients_read_a_transactional_topic_without_stored_markers`:
   kafka-clients (`TxnMarkers.java`), the console consumer, librdkafka
   through confluent-kafka-go, and KafkaJS read a partition that ends in an
@@ -118,10 +118,10 @@ added to the WAL, the objects, or `EndTxn`.
 - `mirror_maker_copies_only_committed_records_from_camus`: MirrorMaker 2
   with a `read_committed` source consumer copies the committed records
   from one Camus cluster to another and none of the aborted ones.
-- `crates/broker/tests/txn.rs`: a raw fetch shows the marker, and
+- `crates/broker/tests/it/txn.rs`: a raw fetch shows the marker, and
   ListOffsets returns the LSO. `an_r2_transaction_of_several_batches_commits_them_all`
   needs MinIO.
-- `crates/broker/tests/txn.rs`
+- `crates/broker/tests/it/txn.rs`
   `read_committed_list_offsets_reads_past_finished_transactions`: 300
   finished transactional ids, more than a page, then ListOffsets answers.
   `a_read_committed_timestamp_lookup_stops_at_an_open_transaction` (MinIO):
