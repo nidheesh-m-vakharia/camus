@@ -32,6 +32,8 @@ edit that crate.
 cargo build --workspace
 cargo nextest run --workspace --locked     # what CI runs
 cargo test -p <crate> --test <file>        # one suite
+cargo test -p camus-broker --test it <suite>::  # one broker suite
+cargo test -p camus-broker --test it <suite>::  # one broker suite
 scripts/agent-check.sh                     # rules below + tests, before a PR
 ```
 

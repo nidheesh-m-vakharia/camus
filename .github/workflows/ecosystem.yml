@@ -58,4 +58,4 @@ jobs:
           CAMUS_ECOSYSTEM: "1"
           CAMUS_ECOSYSTEM_DOCKER: "1"
           CAMUS_REQUIRE_CLIENTS: "1"
-        run: cargo test -p camus-broker --locked --test ecosystem -- --test-threads=1
+        run: cargo test -p camus-broker --locked --test it ecosystem:: -- --test-threads=1

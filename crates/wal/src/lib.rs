@@ -509,7 +509,7 @@ const GROUP_BYTES: usize = 1024 * 1024;
 /// producers did 0.12 fsyncs per ack against 0.06 with one slot
 /// ([#129](https://github.com/nidheesh-m-vakharia/camus/issues/129)). Four
 /// slots, taken before the pack, measured 10.4 MiB/s and 0.18 fsyncs per ack
-/// against 14.9 MiB/s and 0.07 (`broker/tests/throughput.rs`, 32 producers).
+/// against 14.9 MiB/s and 0.07 (`broker/tests/it/throughput.rs`, 32 producers).
 const IN_FLIGHT: usize = 2;
 
 /// Group commit (ADR 0006). Batches that arrive while entries are being

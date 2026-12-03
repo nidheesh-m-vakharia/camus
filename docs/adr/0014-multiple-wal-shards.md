@@ -26,7 +26,7 @@ That leaves three Kafka behaviors out of reach:
 
 Issues #47, #48, #49, and #54 assumed the shards existed. This ADR records
 how they were built. The delivery steps below are in the tree, covered by
-`crates/broker/tests/wal_shards.rs` and the ecosystem leader-election run.
+`crates/broker/tests/it/wal_shards.rs` and the ecosystem leader-election run.
 
 ## Decision
 

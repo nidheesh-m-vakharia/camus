@@ -58,7 +58,7 @@ producers=32: append RPC 14.44 ms on the leader, 10.56 ms handling on a follower
 
 === allocator: --features mimalloc
 
-thread 'wal_versus_r2_produce_latency' (17635) panicked at crates/broker/tests/latency.rs:78:9:
+thread 'wal_versus_r2_produce_latency' (17635) panicked at crates/broker/tests/it/latency.rs:78:9:
 
 --- throughput brokers=3
 

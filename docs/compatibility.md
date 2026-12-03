@@ -423,7 +423,7 @@ misses a key that 4.4.0 advertises, Phase 0 adds the row as unimplemented.
 | Debezium 3.7.1, Postgres and MySQL connectors | snapshot; insert, update, delete, and tombstone; MySQL schema history topic with unlimited retention and a schema change; resume after a worker restart; Postgres with exactly-once source tasks. Behind `CAMUS_ECOSYSTEM_DOCKER=1` | [nightly](https://github.com/nidheesh-m-vakharia/camus/actions/workflows/ecosystem.yml) |
 | kafka-python | tracked; not in the harness | - |
 
-The ecosystem harness (`crates/broker/tests/ecosystem.rs`) found and fixed
+The ecosystem harness (`crates/broker/tests/it/ecosystem.rs`) found and fixed
 two gaps: DescribeConfigs did not answer for the broker resource, and a
 ListOffsets v1-3 response carried a leader epoch those versions cannot
 encode, closing the connection. The transactional readers found four more,

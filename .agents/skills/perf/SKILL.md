@@ -19,7 +19,7 @@ description: Performance work on Camus. Run the benchmark suites, compare agains
 The benchmarks are `#[ignore]` tests. Start MinIO first (`run-cluster`).
 
 ```
-CAMUS_MINIO=1 cargo test --release -p camus-broker --test <name> -- --ignored --nocapture
+CAMUS_MINIO=1 cargo test --release -p camus-broker --test it <name>:: -- --ignored --nocapture
 ```
 
 | Test | Measures |

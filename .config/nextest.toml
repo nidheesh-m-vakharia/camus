@@ -6,5 +6,5 @@ test-threads = 4
 # The ecosystem suite shares ports and Docker. One test at a time, including
 # when the global cap is raised.
 [[profile.default.overrides]]
-filter = 'binary(ecosystem)'
+filter = 'test(/^ecosystem::/)'
 threads-required = 8

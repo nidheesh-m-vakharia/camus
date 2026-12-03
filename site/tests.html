@@ -88,7 +88,7 @@ docker compose up -d minio create-bucket
 CAMUS_MINIO=1 cargo test -p camus-storage --test minio</code></pre>
       <p>The bucket has to exist first. The compose command and the default keys are on the <a href="minio.html">bucket</a> page. <code>CAMUS_MINIO=1</code> is the opt-in. Without it, those tests skip instead of failing on a missing endpoint.</p>
       <h2>Three processes</h2>
-      <p><code>cargo test -p camus-broker --test cluster</code> starts three broker processes, commits a metadata write, kills the leader, and checks that a new write commits. It is the same property as the <a href="brokers.html">brokers profile</a>, without Docker.</p>
+      <p><code>cargo test -p camus-broker --test it cluster::</code> starts three broker processes, commits a metadata write, kills the leader, and checks that a new write commits. It is the same property as the <a href="brokers.html">brokers profile</a>, without Docker.</p>
       <h2>What CI publishes</h2>
       <p>GitHub Actions runs <code>cargo fmt --all --check</code> and <code>cargo test --workspace --locked</code> on pull requests and on <code>main</code>. That job does not start MinIO. A separate job starts MinIO and runs the broker tests with <code>CAMUS_MINIO=1</code>. A green <code>main</code> publishes <code>ghcr.io/nidheesh-m-vakharia/camus</code>, tagged <code>latest</code> and the commit. The package stays private until that is changed in the GitHub package settings.</p>
 

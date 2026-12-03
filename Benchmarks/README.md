@@ -214,13 +214,13 @@ are not in this table.
 ## How to run
 
 ```text
-CAMUS_MINIO=1 cargo test --release -p camus-broker --test latency -- --ignored --nocapture
-CAMUS_MINIO=1 cargo test --release -p camus-broker --test throughput -- --ignored --nocapture
-CAMUS_BENCH_BROKERS=1 CAMUS_MINIO=1 cargo test --release -p camus-broker --test throughput -- --ignored --nocapture
-CAMUS_MINIO=1 CAMUS_BENCH_BROKERS=1 CAMUS_BENCH_PARTITIONS=8 cargo test --release -p camus-broker --test latency -- --ignored --nocapture
-CAMUS_MINIO=1 cargo test --release -p camus-broker --test extent_cost -- --ignored --nocapture
-cargo test --release -p camus-broker --test tail_latency -- --ignored --nocapture
-cargo test --release -p camus-broker --test pipelined_throughput -- --ignored --nocapture
+CAMUS_MINIO=1 cargo test --release -p camus-broker --test it latency:: -- --ignored --nocapture
+CAMUS_MINIO=1 cargo test --release -p camus-broker --test it throughput:: -- --ignored --nocapture
+CAMUS_BENCH_BROKERS=1 CAMUS_MINIO=1 cargo test --release -p camus-broker --test it throughput:: -- --ignored --nocapture
+CAMUS_MINIO=1 CAMUS_BENCH_BROKERS=1 CAMUS_BENCH_PARTITIONS=8 cargo test --release -p camus-broker --test it latency:: -- --ignored --nocapture
+CAMUS_MINIO=1 cargo test --release -p camus-broker --test it extent_cost:: -- --ignored --nocapture
+cargo test --release -p camus-broker --test it tail_latency:: -- --ignored --nocapture
+cargo test --release -p camus-broker --test it pipelined_throughput:: -- --ignored --nocapture
 cargo test --release -p camus-metadata --test write_throughput -- --ignored --nocapture
 ```
 
