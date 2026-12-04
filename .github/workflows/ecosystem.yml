@@ -25,7 +25,10 @@ jobs:
           node-version: "22"
       - uses: actions/setup-go@v6
         with:
-          go-version-file: crates/broker/tests/gophase5/go.mod
+          # The confluent-kafka-go module asks for a newer Go than the
+          # franz-go modules. setup-go installs that toolchain;
+          # GOTOOLCHAIN=local then refuses to fetch another one.
+          go-version-file: crates/broker/tests/ecosystem/confluent_kafka_go/go.mod
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "8.0.x"
@@ -58,4 +61,6 @@ jobs:
           CAMUS_ECOSYSTEM: "1"
           CAMUS_ECOSYSTEM_DOCKER: "1"
           CAMUS_REQUIRE_CLIENTS: "1"
-        run: cargo test -p camus-broker --locked --test it ecosystem:: -- --test-threads=1
+        # Quoted. A bare test filter on this line is a YAML syntax error, and
+        # GitHub then fails every push of this file with no jobs.
+        run: "cargo test -p camus-broker --locked --test it 'ecosystem::' -- --test-threads=1"

@@ -55,7 +55,7 @@ COPY --from=build /src/target/release/camus-broker /usr/local/bin/camus-broker
 COPY --from=build /src/target/release/camus /usr/local/bin/camus
 COPY deploy/broker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
-USER camus
-VOLUME /data
+# Root, so the entrypoint can chown a platform volume mounted at /data
+# (Railway's is root-owned) and then drop to camus.
 EXPOSE 18001 9092
 ENTRYPOINT ["docker-entrypoint.sh"]

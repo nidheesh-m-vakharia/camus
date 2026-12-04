@@ -43,7 +43,15 @@ fn dist() -> PathBuf {
     std::fs::create_dir_all(&root).unwrap();
     let archive = root.join("kafka.tgz");
     let fetched = Command::new("curl")
-        .args(["-sfL", "-o"])
+        .args([
+            "--retry",
+            "5",
+            "--retry-all-errors",
+            "--retry-delay",
+            "2",
+            "-sfL",
+            "-o",
+        ])
         .arg(&archive)
         .arg(format!(
             "https://archive.apache.org/dist/kafka/4.4.0/{KAFKA}.tgz"

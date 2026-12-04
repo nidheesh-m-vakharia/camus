@@ -16,7 +16,8 @@ export default defineRailway(() => {
       "/data": data,
     },
     env: {
-      // The image drops privileges. A Railway volume is root-owned.
+      // The entrypoint chowns /data, then drops to camus. Railway runs the
+      // container as this uid so that chown is allowed on its volume.
       RAILWAY_RUN_UID: "0",
       // Stay under the 1 GiB volume. The default hold is 8 GiB.
       CAMUS_WAL_DISK_LIMIT: "268435456",
