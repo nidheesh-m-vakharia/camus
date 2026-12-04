@@ -56,6 +56,5 @@ COPY --from=build /src/target/release/camus /usr/local/bin/camus
 COPY deploy/broker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 USER camus
-VOLUME /data
 EXPOSE 18001 9092
 ENTRYPOINT ["docker-entrypoint.sh"]
