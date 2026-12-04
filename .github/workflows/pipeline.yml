@@ -24,6 +24,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
+      - name: Entrypoint
+        run: sh deploy/broker/entrypoint_test.sh
       - name: No added unwrap/expect
         run: scripts/agent-check.sh --no-test
       - name: Test
@@ -81,12 +83,12 @@ jobs:
         run: |
           jars=target/kafka-jars
           mkdir -p "$jars"
-          curl -fsSL -o "$jars/kafka-clients-4.4.0.jar" https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/4.4.0/kafka-clients-4.4.0.jar
-          curl -fsSL -o "$jars/zstd-jni-1.5.7-17.jar" https://repo1.maven.org/maven2/com/github/luben/zstd-jni/1.5.7-17/zstd-jni-1.5.7-17.jar
-          curl -fsSL -o "$jars/lz4-java-1.11.2.jar" https://repo1.maven.org/maven2/at/yawk/lz4/lz4-java/1.11.2/lz4-java-1.11.2.jar
-          curl -fsSL -o "$jars/snappy-java-1.1.10.7.jar" https://repo1.maven.org/maven2/org/xerial/snappy/snappy-java/1.1.10.7/snappy-java-1.1.10.7.jar
-          curl -fsSL -o "$jars/slf4j-api-1.7.36.jar" https://repo1.maven.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.jar
-          curl -fsSL -o "$jars/slf4j-simple-1.7.36.jar" https://repo1.maven.org/maven2/org/slf4j/slf4j-simple/1.7.36/slf4j-simple-1.7.36.jar
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL -o "$jars/kafka-clients-4.4.0.jar" https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/4.4.0/kafka-clients-4.4.0.jar
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL -o "$jars/zstd-jni-1.5.7-17.jar" https://repo1.maven.org/maven2/com/github/luben/zstd-jni/1.5.7-17/zstd-jni-1.5.7-17.jar
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL -o "$jars/lz4-java-1.11.2.jar" https://repo1.maven.org/maven2/at/yawk/lz4/lz4-java/1.11.2/lz4-java-1.11.2.jar
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL -o "$jars/snappy-java-1.1.10.7.jar" https://repo1.maven.org/maven2/org/xerial/snappy/snappy-java/1.1.10.7/snappy-java-1.1.10.7.jar
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL -o "$jars/slf4j-api-1.7.36.jar" https://repo1.maven.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.jar
+          curl --retry 5 --retry-all-errors --retry-delay 2 -fsSL -o "$jars/slf4j-simple-1.7.36.jar" https://repo1.maven.org/maven2/org/slf4j/slf4j-simple/1.7.36/slf4j-simple-1.7.36.jar
           # The Rust cache restores target/, including a venv whose pip
           # script points at a Python that is not on this runner.
           rm -rf target/pykafka

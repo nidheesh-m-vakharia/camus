@@ -401,7 +401,15 @@ fn kafka_jars() -> PathBuf {
             continue;
         }
         let status = Command::new("curl")
-            .args(["-fsSL", "-o"])
+            .args([
+                "--retry",
+                "5",
+                "--retry-all-errors",
+                "--retry-delay",
+                "2",
+                "-fsSL",
+                "-o",
+            ])
             .arg(&path)
             .arg(url)
             .status()

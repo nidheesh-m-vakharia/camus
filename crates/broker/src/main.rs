@@ -159,6 +159,9 @@ struct ScanQuery {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Before clap, so a container log shows the process started even when
+    // the flags are rejected. Railway was reporting no output at all.
+    eprintln!("camus-broker: starting");
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -168,7 +171,12 @@ async fn main() -> anyhow::Result<()> {
     for line in settings.report_lines() {
         eprintln!("config {line}");
     }
-    std::fs::create_dir_all(&args.data_dir)?;
+    std::fs::create_dir_all(&args.data_dir).map_err(|err| {
+        anyhow::anyhow!(
+            "create {}: {err} (this user must be able to write the data directory)",
+            args.data_dir.display()
+        )
+    })?;
     let listener = tokio::net::TcpListener::bind(&args.http_addr).await?;
     let http_bound = listener.local_addr()?;
     if camus_raft::quic::enabled() {
@@ -290,6 +298,23 @@ async fn main() -> anyhow::Result<()> {
                 .with_state(Arc::clone(&wal)),
         );
 
+    // AppendEntries carries produce batches. axum's default 2 MB body limit
+    // rejected a single 1 MiB client batch once JSON-encoded, and replication
+    // stalled until followers elected. The shard caps an RPC well under this.
+    let app = app.layer(axum::extract::DefaultBodyLimit::max(RAFT_BODY_LIMIT));
+    // Raft RPCs are small request/response pairs; Nagle plus delayed ACK
+    // would add tens of milliseconds to every quorum round trip.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
+    let bound = http_bound;
+    std::fs::write(args.data_dir.join("listen-addr"), bound.to_string())?;
+    info!(node_id = args.node_id, %bound, "metadata broker listening");
+    // /health has to accept before the Kafka listener. That listener bails
+    // when object storage is not configured, and a platform healthcheck
+    // gives up while the process is still inside start_kafka.
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
     let kafka_addr = settings.get("kafka.addr").to_string();
     if !kafka_addr.is_empty() {
         let kafka = start_kafka(
@@ -304,19 +329,9 @@ async fn main() -> anyhow::Result<()> {
         let _ = admin.kafka.set(kafka);
     }
 
-    let bound = http_bound;
-    std::fs::write(args.data_dir.join("listen-addr"), bound.to_string())?;
-    info!(node_id = args.node_id, %bound, "metadata broker listening");
-    // AppendEntries carries produce batches. axum's default 2 MB body limit
-    // rejected a single 1 MiB client batch once JSON-encoded, and replication
-    // stalled until followers elected. The shard caps an RPC well under this.
-    let app = app.layer(axum::extract::DefaultBodyLimit::max(RAFT_BODY_LIMIT));
-    // Raft RPCs are small request/response pairs; Nagle plus delayed ACK
-    // would add tens of milliseconds to every quorum round trip.
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
-    axum::serve(listener, app).await?;
+    server
+        .await
+        .map_err(|err| anyhow::anyhow!("http server task stopped: {err}"))??;
     Ok(())
 }
 
