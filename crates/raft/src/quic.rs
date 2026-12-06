@@ -155,13 +155,17 @@ pub fn flag_enabled(value: Option<&str>) -> bool {
     matches!(value, Some("on") | Some("1") | Some("true"))
 }
 
-/// Heartbeat and election timeouts, in milliseconds: 200, then 400–800.
+/// Heartbeat and election timeouts, in milliseconds: 200, then 1000–2000.
 /// openraft uses `heartbeat_interval` as the timeout for every AppendEntries,
 /// including ones that carry entries. At 50 ms the GitHub runner cancelled
 /// those RPCs, the leader stepped down, and CreateTopics came back
-/// `NOT_LEADER_OR_FOLLOWER`. Election stays above the heartbeat.
+/// `NOT_LEADER_OR_FOLLOWER`. The election timeout is 5–10 heartbeats: at
+/// 400–800 ms, two AppendEntries slower than 200 ms under load (a busy
+/// runner, a shared host) were enough for a follower to depose a healthy
+/// leader, and `wal_shard_survives_losing_the_leader_then_a_follower` saw a
+/// follower accept a produce. A dead leader is now noticed in 1–2 s.
 pub fn raft_timeouts() -> (u64, u64, u64) {
-    (200, 400, 800)
+    (200, 1000, 2000)
 }
 
 /// The process endpoint, after [`install`](ControlEndpoint::install).

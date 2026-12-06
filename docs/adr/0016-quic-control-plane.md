@@ -142,8 +142,11 @@ Phase 5's shorter timings are not applied. On that runner, with 15 /
 the client's 30 second timeout. The 50 ms heartbeat stayed in force after
 that, and it is also the timeout of every AppendEntries. On 2026-11-12 the
 runner cancelled those RPCs, leaders stepped down, and `wal_shards` saw
-`NOT_LEADER_OR_FOLLOWER` on CreateTopics. The heartbeat is 200 ms and the
-election timeout is 400–800 ms. A shorter window waits on a phase-0 run.
+`NOT_LEADER_OR_FOLLOWER` on CreateTopics. The heartbeat is 200 ms. The
+election timeout was 400–800 ms until 2026-12-05, when two slow
+AppendEntries under load were enough to depose a healthy leader (a follower
+accepted a produce in `wal_cluster`); it is now 1000–2000 ms, five to ten
+heartbeats. A shorter window waits on a phase-0 run.
 The phase-0 failover timings, heartbeat percentiles, and spurious-election
 count have not been recorded; this record does not invent them. The
 10-minute packet-loss soak is not part of the default test suite.
