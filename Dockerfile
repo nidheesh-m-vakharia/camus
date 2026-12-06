@@ -42,7 +42,12 @@ RUN mkdir -p \
     && cargo build --release --locked -p camus-broker -p camus-cli
 
 COPY crates crates
-RUN cargo build --release --locked -p camus-broker -p camus-cli
+# COPY keeps the sources' original mtimes, which are older than the stub build
+# above, so cargo would keep the empty stub binaries and ship them. Touch the
+# crate roots so it rebuilds them from the real sources.
+RUN find crates -path '*/src/lib.rs' -o -path '*/src/main.rs' | xargs touch \
+    && cargo build --release --locked -p camus-broker -p camus-cli \
+    && test "$(stat -c %s target/release/camus-broker)" -gt 5000000
 
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -56,6 +61,5 @@ COPY --from=build /src/target/release/camus /usr/local/bin/camus
 COPY deploy/broker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 755 /usr/local/bin/docker-entrypoint.sh
 USER camus
-VOLUME /data
 EXPOSE 18001 9092
 ENTRYPOINT ["docker-entrypoint.sh"]
