@@ -23,7 +23,7 @@ Alternatives.
 ## Context
 
 A Camus cluster is one region. Metadata and each WAL shard elect inside
-that region, on a 200 ms heartbeat and a 400–800 ms election timeout
+that region, on a 200 ms heartbeat and a 1000–2000 ms election timeout
 ([0016](0016-quic-control-plane.md)). A round trip into another region is
 the same size as that window, so a voter set that crosses regions stalls
 elections and every ack. [Issue 147](https://github.com/nidheesh-m-vakharia/camus/issues/147)
