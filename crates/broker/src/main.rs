@@ -1614,8 +1614,23 @@ async fn truncate_to_sealed(
     let leader = old.leader();
     let healthy = if leader == Some(me) {
         old.leads_quorum(std::time::Duration::from_secs(2))
+    } else if leader.is_some() {
+        // A follower keeps naming a dead leader until its own election
+        // timeout fires, so a leader it still names may already be gone.
+        // Give it one full election timeout to drop that leader before
+        // calling the shard healthy.
+        let (_, _, election_max) = camus_raft::quic::raft_timeouts();
+        let until = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(election_max + election_max / 4);
+        loop {
+            let now = old.leader();
+            if now.is_none() || tokio::time::Instant::now() >= until {
+                break now.is_some();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     } else {
-        leader.is_some()
+        false
     };
     if healthy {
         return Err((
