@@ -2638,8 +2638,16 @@ async fn start_kafka(
         let (host, port) = advertised
             .rsplit_once(':')
             .ok_or_else(|| anyhow::anyhow!("advertised.listeners must be host:port"))?;
-        (host.to_string(), port.parse()?)
+        (unbracket(host).to_string(), port.parse()?)
     };
+    let loopback = host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if loopback && !bind.ip().is_loopback() {
+        tracing::warn!(
+            "Kafka listener on {bind} advertises {host}:{port}, which only reaches clients on this host; set --advertised-addr or CAMUS_ADVERTISED_HOST"
+        );
+    }
     // The MinIO fallbacks are for development. A broker serving TLS must be
     // told where its log lives instead of silently using a local stand-in.
     if !dev_plaintext {
@@ -2850,15 +2858,26 @@ fn topic_config(admin: &Admin, name: &str) -> Result<String, (StatusCode, String
 }
 
 /// Host and port clients should dial. `CAMUS_ADVERTISED_HOST` wins. On
-/// Railway, the public TCP proxy is used when that pair is unset.
+/// Railway, the public TCP proxy is used when that pair is unset, and the
+/// private domain on the bound port when there is no proxy either.
 fn advertised_kafka(bind: SocketAddr, bound_port: u16) -> (String, i32) {
-    let host = std::env::var("CAMUS_ADVERTISED_HOST")
-        .ok()
-        .or_else(|| std::env::var("RAILWAY_TCP_PROXY_DOMAIN").ok());
-    let port = std::env::var("CAMUS_ADVERTISED_PORT")
-        .ok()
-        .or_else(|| std::env::var("RAILWAY_TCP_PROXY_PORT").ok());
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let port = env("CAMUS_ADVERTISED_PORT");
+    let (host, port) =
+        match env("CAMUS_ADVERTISED_HOST").or_else(|| env("RAILWAY_TCP_PROXY_DOMAIN")) {
+            Some(host) => (Some(host), port.or_else(|| env("RAILWAY_TCP_PROXY_PORT"))),
+            None => (env("RAILWAY_PRIVATE_DOMAIN"), port),
+        };
     advertised_endpoint(bind, bound_port, host.as_deref(), port.as_deref())
+}
+
+/// `[::1]` as `::1`. Kafka's Metadata carries the host and port apart, so
+/// an IPv6 host is sent without brackets, as Kafka sends it.
+fn unbracket(host: &str) -> &str {
+    let host = host.trim();
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 fn advertised_endpoint(
@@ -2867,14 +2886,7 @@ fn advertised_endpoint(
     host: Option<&str>,
     port: Option<&str>,
 ) -> (String, i32) {
-    let host = host.and_then(|value| {
-        let value = value.trim();
-        if value.is_empty() {
-            None
-        } else {
-            Some(value)
-        }
-    });
+    let host = host.map(unbracket).filter(|value| !value.is_empty());
     let port = port
         .and_then(|value| value.trim().parse().ok())
         .filter(|port: &i32| *port > 0);
@@ -2927,7 +2939,7 @@ fn load_tls(
 mod tests {
     use std::net::SocketAddr;
 
-    use super::{advertised_endpoint, shard_count_for};
+    use super::{advertised_endpoint, shard_count_for, unbracket};
 
     #[test]
     fn shard_count_follows_cores_and_shares_them_across_voters() {
@@ -2944,6 +2956,35 @@ mod tests {
             advertised_endpoint(bind, 9092, None, None),
             ("127.0.0.1".into(), 9092)
         );
+    }
+
+    #[test]
+    fn ipv6_binds_advertise_their_address_without_brackets() -> anyhow::Result<()> {
+        let bind: SocketAddr = "[::]:9092".parse()?;
+        assert_eq!(
+            advertised_endpoint(bind, 9092, None, None),
+            ("127.0.0.1".into(), 9092)
+        );
+        let bind: SocketAddr = "[fd12::7]:9092".parse()?;
+        assert_eq!(
+            advertised_endpoint(bind, 9092, None, None),
+            ("fd12::7".into(), 9092)
+        );
+        assert_eq!(
+            advertised_endpoint(bind, 9092, Some("[fd12::8]"), None),
+            ("fd12::8".into(), 9092)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unbracket_strips_only_a_matched_pair() {
+        assert_eq!(unbracket("[::1]"), "::1");
+        assert_eq!(
+            unbracket(" camus.railway.internal "),
+            "camus.railway.internal"
+        );
+        assert_eq!(unbracket("[::1"), "[::1");
     }
 
     #[test]

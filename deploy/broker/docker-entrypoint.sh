@@ -6,10 +6,17 @@ set -eu
 auto=0
 if [ "$#" -eq 0 ]; then
     auto=1
+    # Every interface. [::] also takes IPv4 on Linux, and platform private
+    # networks such as Railway's resolve to IPv6 only. A kernel without
+    # IPv6 has no if_inet6, and gets 0.0.0.0.
+    any=0.0.0.0
+    if [ -e /proc/net/if_inet6 ]; then
+        any='[::]'
+    fi
     set -- \
         --node-id "${CAMUS_NODE_ID:-1}" \
-        --http-addr "${CAMUS_HTTP_ADDR:-0.0.0.0:${PORT:-18001}}" \
-        --kafka-addr "${CAMUS_KAFKA_ADDR:-0.0.0.0:9092}" \
+        --http-addr "${CAMUS_HTTP_ADDR:-${any}:${PORT:-18001}}" \
+        --kafka-addr "${CAMUS_KAFKA_ADDR:-${any}:9092}" \
         --data-dir "${CAMUS_DATA_DIR:-/data}" \
         --dev-plaintext \
         --allow-non-loopback
