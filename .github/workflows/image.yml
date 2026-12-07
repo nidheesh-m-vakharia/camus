@@ -113,8 +113,11 @@ jobs:
           done
           docker buildx imagetools create "$@"
           docker buildx imagetools inspect "$first"
+          platforms=$(docker buildx imagetools inspect "$first" \
+            --format '{{range .Manifest.Manifests}}{{if .Platform}}{{.Platform.OS}}/{{.Platform.Architecture}} {{end}}{{end}}')
           for platform in linux/amd64 linux/arm64; do
-            docker buildx imagetools inspect "$first" --format '{{json .Manifest}}' \
-              | grep -q "\"architecture\":\"${platform#linux/}\"" \
-              || { echo "::error::$first has no $platform image"; exit 1; }
+            case " $platforms " in
+              *" $platform "*) ;;
+              *) echo "::error::$first has no $platform image (has: $platforms)"; exit 1 ;;
+            esac
           done
