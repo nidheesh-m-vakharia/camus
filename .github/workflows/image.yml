@@ -1,0 +1,120 @@
+name: image
+
+# The broker image for linux/amd64 and linux/arm64. Each platform builds on
+# a native runner, because an emulated Rust build is far too slow. With
+# `push`, each one is pushed by digest, and the merge job publishes one
+# manifest list under every tag. Without it, both platforms only build.
+
+on:
+  workflow_call:
+    inputs:
+      push:
+        type: boolean
+        required: true
+      # One tag per line. Blank lines are skipped.
+      tags:
+        type: string
+        required: true
+      labels:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        if: inputs.push
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ inputs.labels }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=${{ inputs.push }}
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,scope=image-${{ matrix.arch }},mode=min
+      - name: Record the digest
+        if: inputs.push
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        if: inputs.push
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: manifest
+    if: inputs.push
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the manifest list
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAGS: ${{ inputs.tags }}
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -eu
+          set --
+          first=""
+          for tag in $(printf '%s\n' "$TAGS" | tr -d ' '); do
+            set -- "$@" -t "$tag"
+            first=${first:-$tag}
+          done
+          if [ -z "$first" ]; then
+            echo "::error::no tags"
+            exit 1
+          fi
+          for digest in *; do
+            set -- "$@" "$IMAGE@sha256:$digest"
+          done
+          docker buildx imagetools create "$@"
+          docker buildx imagetools inspect "$first"
+          for platform in linux/amd64 linux/arm64; do
+            docker buildx imagetools inspect "$first" --format '{{json .Manifest}}' \
+              | grep -q "\"architecture\":\"${platform#linux/}\"" \
+              || { echo "::error::$first has no $platform image"; exit 1; }
+          done

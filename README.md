@@ -21,7 +21,10 @@ the places Camus deliberately differs, are in
 ## Run one broker
 
 Docker listens on 18001 (HTTP admin) and 9092 (Kafka PLAINTEXT), then
-initializes a one-node group. Clients use `127.0.0.1:9092`.
+initializes a one-node group. Clients use `127.0.0.1:9092`. The image binds
+`[::]`, which takes IPv4 and IPv6, or `0.0.0.0` on a kernel without IPv6;
+`CAMUS_HTTP_ADDR` and `CAMUS_KAFKA_ADDR` override either. Images are
+published for `linux/amd64` and `linux/arm64`.
 
 ```
 docker build -t camus .
@@ -60,7 +63,9 @@ container does not see MinIO on the host at `127.0.0.1`; point
 Set `CAMUS_S3_VIRTUAL_HOST=1` for a virtual-hosted endpoint such as a
 Railway Bucket. `CAMUS_ADVERTISED_HOST` and `CAMUS_ADVERTISED_PORT` are
 the address clients should dial. On Railway those fall back to
-`RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT`.
+`RAILWAY_TCP_PROXY_DOMAIN` and `RAILWAY_TCP_PROXY_PORT`, and without a TCP
+proxy to `RAILWAY_PRIVATE_DOMAIN` on the bound port. An IPv6 host may be
+written with or without brackets.
 
 `GET /admin/metrics` returns JSON, including `current_leader` and
 `wal_leader`. `GET /metrics` is Prometheus: consumer lag, WAL upload lag,

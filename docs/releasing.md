@@ -1,6 +1,8 @@
 # Releasing
 
 Camus ships one image, `ghcr.io/nidheesh-m-vakharia/camus`, on three channels.
+Every tag is a manifest list for `linux/amd64` and `linux/arm64`, each built
+on a native runner by `.github/workflows/image.yml`.
 
 | Channel | Tag | When | From |
 | --- | --- | --- | --- |
