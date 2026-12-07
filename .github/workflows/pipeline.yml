@@ -102,8 +102,8 @@ jobs:
           cargo nextest run -p camus-broker --locked --tests
           cargo nextest run -p camus-storage --locked --test minio
 
-  image:
-    name: image
+  images:
+    name: images
     permissions:
       contents: read
       packages: write
@@ -115,3 +115,17 @@ jobs:
       tags: |
         ghcr.io/${{ github.repository }}:main
         ghcr.io/${{ github.repository }}:${{ github.sha }}
+
+  # Branch protection requires a check named "image". The reusable workflow
+  # reports one check per platform, so this one stands for all of them. A
+  # skipped required check counts as passed, hence always() and the result test.
+  image:
+    name: image
+    needs: images
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every platform built
+        env:
+          RESULT: ${{ needs.images.result }}
+        run: test "$RESULT" = success
