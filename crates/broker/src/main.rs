@@ -1660,13 +1660,26 @@ async fn truncate_to_sealed(
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(0);
     let raised = base.saturating_add(old.term() as i64);
-    metadata_write(
-        &admin,
-        &kafka::epoch_base_key(body.shard),
-        &raised.to_string(),
-    )
-    .await
-    .map_err(|err| (StatusCode::SERVICE_UNAVAILABLE, err.to_string()))?;
+    // The brokers that took the shard down may have taken the metadata
+    // leader with them. Nothing has changed yet and the write is idempotent,
+    // so retry it while the metadata group elects a new leader.
+    let (_, _, election_max) = camus_raft::quic::raft_timeouts();
+    let until = tokio::time::Instant::now() + std::time::Duration::from_millis(election_max * 4);
+    loop {
+        match metadata_write(
+            &admin,
+            &kafka::epoch_base_key(body.shard),
+            &raised.to_string(),
+        )
+        .await
+        {
+            Ok(()) => break,
+            Err(_) if tokio::time::Instant::now() < until => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(err) => return Err((StatusCode::SERVICE_UNAVAILABLE, err.to_string())),
+        }
+    }
     let _ = old.raft.shutdown().await;
     let dir = shard_dir(&admin.wal_dir, body.shard);
     let stamp = std::time::SystemTime::now()
