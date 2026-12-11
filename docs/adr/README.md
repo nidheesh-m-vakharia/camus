@@ -30,6 +30,7 @@ accepted. 0018 is built through phase 2; its phase 3 is accepted and being built
 | [0019](0019-txn-span-in-the-wal.md) | Transaction spans live in the WAL until `EndTxn` |
 | [0020](0020-one-region-per-cluster.md) | One region per cluster, MirrorMaker 2 between regions |
 | [0021](0021-transaction-markers.md) | Transaction markers are made at fetch, not stored |
+| [0023](0023-switching-durability-mode.md) | Switching `durability.mode` on a topic that has data (proposed) |
 | [0022](0022-derived-views.md) | Derived views over the log: tables, graph, vectors (proposed) |
 | [0024](0024-moving-shard-voters.md) | Adding and removing brokers by moving shard voters (proposed) |
 | [0025](0025-client-quotas.md) | Per-principal usage first, then Kafka client quotas (proposed) |
