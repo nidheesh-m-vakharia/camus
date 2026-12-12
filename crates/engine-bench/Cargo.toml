@@ -13,5 +13,5 @@ path = "src/main.rs"
 [dependencies]
 camus-raft = { path = "../raft" }
 fjall = "3"
-redb = "4"
+redb = "5"
 tempfile = "3"
