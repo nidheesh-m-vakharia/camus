@@ -68,10 +68,12 @@ that shard's Raft log and state machine, the same way transaction spans do
 - An acknowledgement is one shard log entry. It is acknowledged to the
   client after the same WAL majority fsync that a produce waits for, so an
   acknowledged record is never redelivered after a failover.
-- Acquisitions and lock expiries are leader-only and are not logged. A new
-  leader treats every non-acknowledged record past the SPSO as
-  `AVAILABLE`, which redelivers it. That matches KIP-932, where a failover
-  can redeliver acquired records and increments their delivery count.
+- Acquisitions are leader-only and are not logged. Releases and lock
+  expiries are logged, with each record's delivery count, as Kafka 4.4.0
+  writes them to its share coordinator. A new leader loads the logged
+  state, so a record in flight during a failover comes back at its last
+  logged state and count, and is redelivered. A failover does not add a
+  delivery attempt (corrected 2026-12-26; this record first said it did).
 - When the SPSO moves past a sealed boundary, the shard leader commits it
   to metadata (`share/<group>/<topic-id>/<partition>`), in the same place
   where `sealed_end` is committed. A shard rebuilt with
@@ -140,6 +142,53 @@ aborted spans as a consumer at `read_committed` (ADR 0021).
 Estimate: one to two weeks for step 1, which builds on the KIP-848
 coordinator; three weeks for step 2; one week for step 3.
 
+### Step 2 design (2026-12-26)
+
+The reference is `docs/kafka-share-fetch-port.md`, Kafka 4.4.0's share
+fetch and acknowledge behaviour read from its source, with a citation for
+every rule. Camus follows it except where this section says otherwise.
+
+- **Crate.** A pure crate, `camus-share`, holds the share-partition state
+  machine and the share session cache, with no I/O. The broker drives it,
+  and the WAL shard replays its logged changes. This mirrors Kafka's split
+  between `SharePartition` and its persister.
+- **Sessions.** They are broker-local and tied to the connection, as in
+  Kafka:
+  - Epoch 0 opens or resets a session without releasing records.
+  - Epoch -1, and a closed connection, release the member's records.
+  - Leaving the group by heartbeat releases nothing.
+  - At most 2,000 sessions per broker (`group.share.max.share.sessions`),
+    refused beyond that, with no eviction.
+- **Logging (2b).** Kafka writes these to its share coordinator; Camus
+  logs the same in one WAL shard entry per partition per request:
+  - every ACCEPT, RELEASE, REJECT, and GAP ack, a session release, and a
+    lock expiry, each with the changed ranges' state and delivery count,
+    and the share-partition start offset;
+  - an ack is answered only after that entry's majority fsync;
+  - acquisitions and RENEW acks are never logged.
+- **Configs.** Group configs (`IncrementalAlterConfigs` on a group
+  resource) are needed for `share.auto.offset.reset`,
+  `share.record.lock.duration.ms`, `share.delivery.count.limit`,
+  `share.partition.max.record.locks`, `share.isolation.level`, and
+  `share.renew.acknowledge.enable`. They are validated and clamped to
+  Kafka's broker bounds.
+- **Dead-letter queue (KIP-1191).** Not supported. A group config setting
+  `errors.deadletterqueue.topic.name` is refused with `INVALID_CONFIG`. If
+  clients need the `share.version` feature reported, Camus reports level
+  1, which tells them there is no DLQ support.
+- **Order of work:**
+  1. group configs;
+  2. `camus-share`, with unit tests;
+  3. the `ShareFetch` and `ShareAcknowledge` handlers;
+  4. WAL logging, then advertising both APIs and the Java client
+     acceptance test;
+  5. step 2c: delivery-limit throttling near the limit, `read_committed`
+     filtering, renew acks, the `record_limit` acquire mode, and metrics.
+
+  `ShareFetch` and `ShareAcknowledge` stay out of `ApiVersions` until 4
+  lands, so no client is ever given an acknowledgement a failover could
+  lose.
+
 ## Consequences
 
 - Camus serves queue workloads through ordinary Kafka clients. It gives
@@ -152,7 +201,8 @@ coordinator; three weeks for step 2; one week for step 3.
   delayed jobs, priorities, and a dead-letter topic. KIP-932 archives a
   record that reaches the delivery limit and does not move it anywhere.
   These are recorded as differences, not planned.
-- A failover redelivers acquired records, as on Kafka. Consumers must be
+- A failover redelivers acquired records, as on Kafka, at their last
+  logged delivery count. Consumers must be
   idempotent, as they must for any at-least-once queue.
 
 ## Alternatives
