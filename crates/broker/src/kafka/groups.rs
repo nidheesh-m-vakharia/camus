@@ -113,13 +113,21 @@ impl Kafka {
             return Err(codes::NOT_COORDINATOR);
         }
         let term = self.node.raft.metrics().borrow().current_term;
+        if *self.coordinator_term.lock().await == Some(term) {
+            return Ok(());
+        }
+        // Everything the old leader committed must be applied here first.
+        // Checked outside the lock, so requests arriving together share one
+        // read round instead of queueing one round each.
+        if self.node.linearizable().await.is_err() {
+            return Err(COORDINATOR_LOAD_IN_PROGRESS);
+        }
         let mut loaded = self.coordinator_term.lock().await;
         if *loaded == Some(term) {
             return Ok(());
         }
-        // Everything the old leader committed must be applied here first.
-        if self.node.linearizable().await.is_err() {
-            return Err(COORDINATOR_LOAD_IN_PROGRESS);
+        if self.leading_term() != Some(term) {
+            return Err(codes::NOT_COORDINATOR);
         }
         let rows = self
             .node

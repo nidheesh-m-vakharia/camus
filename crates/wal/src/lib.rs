@@ -1109,12 +1109,14 @@ impl Shard {
     ///   is above it.
     /// - Leadership is confirmed again after the reading, so no later
     ///   leader can have taken a batch before it.
+    /// - Each confirmation waits out a slow follower for two heartbeats, so
+    ///   both fit the caller's one-second limit.
     pub async fn frontier(&self) -> Option<i64> {
         let clock = self.clock.get()?;
         if !self.stamping.load(Ordering::Acquire) {
             return None;
         }
-        camus_raft::read::ensure_linearizable(&self.raft, camus_raft::read::read_patience())
+        camus_raft::read::ensure_linearizable(&self.raft, camus_raft::read::short_patience())
             .await
             .ok()?;
         let frontier = {
@@ -1130,7 +1132,7 @@ impl Shard {
             };
             self.machine.stamp_frontier(bound)?
         };
-        camus_raft::read::ensure_linearizable(&self.raft, camus_raft::read::read_patience())
+        camus_raft::read::ensure_linearizable(&self.raft, camus_raft::read::short_patience())
             .await
             .ok()?;
         Some(frontier)

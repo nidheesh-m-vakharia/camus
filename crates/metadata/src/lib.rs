@@ -656,6 +656,7 @@ impl MetadataNode {
     ) -> anyhow::Result<Self> {
         let factory = network::InProcFactory {
             group: group.to_string(),
+            node_id,
             router,
         };
         Self::start(node_id, dir, factory).await
