@@ -672,7 +672,14 @@ Step 2b, part 1: share state in the WAL for `wal` topics, 2026-12-27.
     whether committed or failed. Otherwise a rebuild in the same term could
     read the log before an acknowledged update committed, and hand those
     records out again.
-  - Eviction at the share-partition cap skips state with updates in flight. Only when nothing is
+  - Eviction at the share-partition cap considers every group with no
+    session on the broker. It takes a share-partition only if its lock is
+    free and nothing it queued is in flight, and retires it first.
+  - A fetch that found state which has since been retired hands out
+    nothing from it.
+  - A rebuild waits at most 2 seconds for the old state to settle, then
+    answers a retriable error, so a shard without a quorum doesn't hold a
+    build lock. Only when nothing is
   logged does it start at `share.auto.offset.reset`.
 - **Fencing.** A share-partition records the shard's Raft term when it is
   built, and `ShareUpdate` carries it. Under any other term the broker logs
@@ -716,6 +723,8 @@ Step 2b, part 1: share state in the WAL for `wal` topics, 2026-12-27.
   - Broker unit tests:
     - a later commit never hides an earlier failure;
     - a retired share-partition waits for its queued updates.
+    - eviction retires what it takes, and never takes held or unsettled
+      state.
   - `camus-wal`: a share update from another term is refused.
   - `camus-share`:
     - the one-pass merge matches a per-offset model over random updates;

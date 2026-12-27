@@ -167,6 +167,10 @@ impl Progress {
 /// up, so a shard without a quorum cannot pile up waiting tasks.
 const MAX_UPDATES_IN_FLIGHT: u64 = 1024;
 
+/// How long a rebuild waits for the state it replaces to settle, holding a
+/// build lock, before it answers a retriable error and tries again later.
+const RETIRE_WAIT: Duration = Duration::from_secs(2);
+
 /// How long a reply waits for its update to commit before it answers
 /// `REQUEST_TIMED_OUT`, as a produce does without a quorum.
 const COMMIT_WAIT: Duration = Duration::from_secs(15);
@@ -206,7 +210,7 @@ impl Entry {
         let queued = self.queued.load(Ordering::Acquire);
         let mut progress = self.logged.subscribe();
         let settled = tokio::time::timeout(
-            COMMIT_WAIT,
+            RETIRE_WAIT,
             progress.wait_for(|progress| progress.resolved >= queued),
         )
         .await
@@ -292,7 +296,8 @@ impl ShareState {
     }
 
     /// At the cap, drop one share-partition whose group has no session
-    /// here. Whether any does is read without holding both locks at once.
+    /// here, of any such group. Sessions are read without holding both
+    /// locks at once.
     fn make_room(&self) {
         let groups: Vec<String> = match self.partitions.lock() {
             Ok(partitions) if partitions.len() >= MAX_SHARE_PARTITIONS => {
@@ -304,20 +309,31 @@ impl ShareState {
             }
             _ => return,
         };
-        let idle = match self.sessions.lock() {
-            Ok(sessions) => groups.into_iter().find(|group| !sessions.has_group(group)),
-            Err(_) => None,
+        let idle: HashSet<String> = match self.sessions.lock() {
+            Ok(sessions) => groups
+                .into_iter()
+                .filter(|group| !sessions.has_group(group))
+                .collect(),
+            Err(_) => return,
         };
-        let Some(idle) = idle else {
+        if idle.is_empty() {
             return;
-        };
+        }
         if let Ok(mut partitions) = self.partitions.lock() {
-            // One with updates still in flight stays: a rebuild must see
-            // what it logged.
+            // Evicted only if nothing holds its state and nothing it queued
+            // is in flight, and retired first, so nothing more is logged
+            // from it: a rebuild must see everything it logged.
             let evict = partitions
                 .iter()
-                .find(|((group, ..), entry)| *group == idle && entry.settled())
-                .map(|(key, _)| key.clone());
+                .filter(|((group, ..), _)| idle.contains(group))
+                .find_map(|(key, entry)| {
+                    let _held = entry.state.try_lock().ok()?;
+                    if !entry.settled() {
+                        return None;
+                    }
+                    entry.logged.send_modify(|progress| progress.retired = true);
+                    Some(key.clone())
+                });
             if let Some(evict) = evict {
                 partitions.remove(&evict);
             }
@@ -881,6 +897,11 @@ impl Kafka {
             })
             .collect();
         let mut state = shared.state.lock().await;
+        // Retired or failed since this fetch found it: a rebuild may hand
+        // these records out, so this state gives none.
+        if shared.failed() {
+            return Some(Fetched::empty(row));
+        }
         let acquired = state.acquire(
             member,
             &batches,
@@ -1505,5 +1526,42 @@ mod tests {
         waiting.await.map_err(|_| UNKNOWN_SERVER_ERROR)??;
         assert!(entry.settled());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn eviction_retires_and_never_takes_held_or_unsettled_state() {
+        let state = ShareState::new();
+        let entry = |queued: u64| {
+            let made = Arc::new(Entry::new(SharePartition::new(0), 0, 1));
+            made.queued.store(queued, Ordering::Release);
+            made
+        };
+        let held = entry(0);
+        let unsettled = entry(1);
+        let idle = entry(0);
+        let guard = held.state.lock().await;
+        if let Ok(mut partitions) = state.partitions.lock() {
+            partitions.insert(("g".into(), Uuid::nil(), 0), Arc::clone(&held));
+            partitions.insert(("g".into(), Uuid::nil(), 1), Arc::clone(&unsettled));
+            partitions.insert(("g".into(), Uuid::nil(), 2), Arc::clone(&idle));
+            for index in 3..MAX_SHARE_PARTITIONS {
+                let busy = entry(1);
+                partitions.insert(("busy".into(), Uuid::nil(), index as i32), busy);
+            }
+        }
+        // No group has a session, so all are idle; only `idle` may go.
+        state.make_room();
+        drop(guard);
+        assert!(state.get(&("g".into(), Uuid::nil(), 0)).is_some(), "held");
+        assert!(
+            state.get(&("g".into(), Uuid::nil(), 1)).is_some(),
+            "in flight"
+        );
+        assert!(
+            state.get(&("g".into(), Uuid::nil(), 2)).is_none(),
+            "evicted"
+        );
+        assert!(idle.failed(), "retired, so nothing more is logged from it");
+        assert!(!held.failed() && !unsettled.failed());
     }
 }
