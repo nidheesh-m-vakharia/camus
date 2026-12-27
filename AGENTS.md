@@ -14,6 +14,7 @@ R2 or any S3 bucket. Metadata and a short write-ahead log replicate with Raft
 - `crates/storage`: S3 client and disk cache
 - `crates/uploader`: object bundling
 - `crates/coordinator`: consumer groups
+- `crates/share`: share-partition state and share sessions
 - `crates/compactor`: retention and sweep planning
 - `crates/cli`: the `camus admin` CLI
 - `crates/engine-bench`: storage-engine benchmark
