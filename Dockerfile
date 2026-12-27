@@ -12,6 +12,7 @@ COPY crates/broker/Cargo.toml crates/broker/Cargo.toml
 COPY crates/wal/Cargo.toml crates/wal/Cargo.toml
 COPY crates/uploader/Cargo.toml crates/uploader/Cargo.toml
 COPY crates/coordinator/Cargo.toml crates/coordinator/Cargo.toml
+COPY crates/share/Cargo.toml crates/share/Cargo.toml
 COPY crates/compactor/Cargo.toml crates/compactor/Cargo.toml
 COPY crates/cli/Cargo.toml crates/cli/Cargo.toml
 COPY crates/engine-bench/Cargo.toml crates/engine-bench/Cargo.toml
@@ -25,6 +26,7 @@ RUN mkdir -p \
       crates/wal/src \
       crates/uploader/src \
       crates/coordinator/src \
+      crates/share/src \
       crates/compactor/src \
       crates/cli/src \
       crates/engine-bench/src \
@@ -36,6 +38,7 @@ RUN mkdir -p \
     && printf '' > crates/wal/src/lib.rs \
     && printf '' > crates/uploader/src/lib.rs \
     && printf '' > crates/coordinator/src/lib.rs \
+    && printf '' > crates/share/src/lib.rs \
     && printf '' > crates/compactor/src/lib.rs \
     && printf 'fn main() {}\n' > crates/cli/src/main.rs \
     && printf 'fn main() {}\n' > crates/engine-bench/src/main.rs \
