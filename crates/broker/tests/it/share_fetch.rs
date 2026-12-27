@@ -546,3 +546,107 @@ fn a_broker_that_does_not_lead_names_the_leader() -> TestResult {
     assert_eq!((served.error_code, code), (0, Some(0)));
     Ok(())
 }
+
+/// Wait until `node` logs share updates on its shards (ADR 0026, step 2b).
+fn wait_share_logging(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let body = reqwest::blocking::get(format!("http://{}/metrics", node.http))
+            .ok()
+            .and_then(|response| response.text().ok())
+            .unwrap_or_default();
+        let on = body
+            .lines()
+            .find_map(|line| line.strip_prefix("camus_share_logging_shards "))
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|shards| shards > 0);
+        if on {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err("share updates were never logged".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Accept, release and reject three records, so the log holds every kind.
+fn settle_three(addr: &str, topic: Uuid) -> TestResult {
+    let mut a = Member::new(addr, "member-a");
+    assert_eq!(a.fetch(topic, &[], 0).error_code, 0);
+    for value in ["one", "two", "three"] {
+        assert_eq!(produce(addr, value).0, 0);
+    }
+    assert_eq!(
+        fetch_until(&mut a, topic, Duration::from_secs(10))?,
+        vec![(0, 2, 1)]
+    );
+    let acked = a.acknowledge(topic, &[(0, 0, ACCEPT), (1, 1, RELEASE), (2, 2, REJECT)]);
+    assert_eq!((acked.error_code, ack_result(&acked)), (0, Some(0)));
+    Ok(())
+}
+
+/// Acknowledgements are in the WAL before they are answered, so a broker
+/// restart keeps them: the accepted and rejected records stay settled, and
+/// the released one comes back at its logged delivery count.
+#[test]
+fn acknowledgements_survive_a_restart() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut node = single(dir.path(), preview());
+    wait_share_logging(&node)?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    settle_three(&addr, topic)?;
+    assert_eq!(produce(&addr, "four").0, 0);
+
+    node.restart();
+    wait_settled(&[&node]);
+    wait_share_logging(&node)?;
+    let addr = kafka_addr(&node);
+    let mut c = Member::new(&addr, "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(15))?,
+        vec![(1, 1, 2), (3, 3, 1)]
+    );
+    Ok(())
+}
+
+/// The shard leader dies after the acknowledgements; the new one rebuilds
+/// the share-partition from the WAL and hands out only what is unsettled.
+#[test]
+fn a_new_shard_leader_rebuilds_share_state_from_the_wal() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut nodes: Vec<Node> = (1..=3)
+        .map(|id| Node::with(id, &root.path().join(format!("node-{id}")), preview()))
+        .collect();
+    init(&nodes, &[1, 2, 3]);
+    let meta = wait_settled(&nodes.iter().collect::<Vec<_>>());
+    let controller = nodes
+        .iter()
+        .find(|node| node.id == meta)
+        .ok_or("no metadata leader")?;
+    create_wal_topic(&kafka_addr(controller));
+    for node in &nodes {
+        wait_share_logging(node)?;
+    }
+    let (leader, leader_addr) = partition_leader(&kafka_addr(&nodes[0]), None);
+    let topic = topic_id(&leader_addr)?;
+    settle_three(&leader_addr, topic)?;
+
+    let gone = nodes
+        .iter()
+        .position(|node| node.id == leader)
+        .ok_or("leader not found")?;
+    nodes[gone].kill();
+    let survivor = nodes
+        .iter()
+        .find(|node| node.id != leader)
+        .ok_or("no survivor")?;
+    let (_, new_leader) = partition_leader(&kafka_addr(survivor), Some(leader));
+    let mut c = Member::new(&new_leader, "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(15))?,
+        vec![(1, 1, 2)]
+    );
+    Ok(())
+}

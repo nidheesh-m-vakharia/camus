@@ -443,6 +443,9 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
          # HELP camus_wal_stamping_shards WAL shards stamping entries: clock.stamps on and every member reads stamps.\n\
          # TYPE camus_wal_stamping_shards gauge\n\
          camus_wal_stamping_shards {}\n\
+         # HELP camus_share_logging_shards WAL shards logging share updates: every member reads them (ADR 0026, step 2b).\n\
+         # TYPE camus_share_logging_shards gauge\n\
+         camus_share_logging_shards {}\n\
          # HELP camus_stamped_objects 1 while every broker reads stamped objects, so uploads write footer v2 and extent stamps.\n\
          # TYPE camus_stamped_objects gauge\n\
          camus_stamped_objects {}\n\
@@ -514,6 +517,7 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
         kafka::META_SNAPSHOT_INDEX.load(Relaxed),
         kafka::META_SNAPSHOT_AT_MS.load(Relaxed),
         STAMPING_SHARDS.load(Relaxed),
+        SHARE_LOGGING_SHARDS.load(Relaxed),
         u64::from(kafka::STAMPED_OBJECTS.load(Relaxed)),
         camus_wal::STAMPED_BATCHES.load(Relaxed),
         camus_wal::UNSTAMPED_BATCHES.load(Relaxed),
@@ -939,6 +943,13 @@ fn reads_stamped_objects_key(node: NodeId) -> String {
 
 /// Metadata key a broker writes once it reads WAL `StampedTermAppends` and
 /// applies metadata `StampExtentsAt` (ADR 0018, phase 3).
+/// This broker applies `ShareUpdate` WAL entries (ADR 0026, step 2b). A
+/// shard logs share updates only once every member has said so: a member on
+/// an older release would stop replicating at the first one.
+fn logs_share_updates_key(node: NodeId) -> String {
+    format!("capability/logs-share-updates/{node}")
+}
+
 fn reads_stamp_terms_key(node: NodeId) -> String {
     format!("capability/reads-stamp-terms/{node}")
 }
@@ -970,6 +981,9 @@ fn applies_span_stamps_key(node: NodeId) -> String {
 /// Shards whose entries are being stamped, as `gate_stamps` last set them.
 static STAMPING_SHARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Shards this broker holds that log share updates (ADR 0026, step 2b).
+static SHARE_LOGGING_SHARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Say in metadata that this broker reads stamped entries, then each second
 /// let each shard stamp only while every member of it, voter or learner, has
 /// said so. A member on an older release cannot read a stamped entry and
@@ -986,6 +1000,7 @@ async fn gate_stamps(admin: Arc<Admin>) {
         reads_stamp_terms_key(admin.node_id),
         serves_share_groups_key(admin.node_id),
         applies_group_configs_key(admin.node_id),
+        logs_share_updates_key(admin.node_id),
     ];
     let clock_on = admin.settings.is_true("clock.stamps");
     let has = |key: String| admin.node.read_local(&key).ok().flatten().is_some();
@@ -1047,6 +1062,7 @@ async fn gate_stamps(admin: Arc<Admin>) {
                 .all(|member| has(applies_group_configs_key(*member)));
         kafka::GROUP_CONFIGS.store(group_configs, std::sync::atomic::Ordering::Release);
         let mut stamping = 0;
+        let mut share_logging = 0;
         for (_, shard) in admin.wal.all() {
             let members = shard.members();
             let all_read = !members.is_empty()
@@ -1065,9 +1081,16 @@ async fn gate_stamps(admin: Arc<Admin>) {
                         .iter()
                         .all(|member| has(reads_stamp_terms_key(*member))),
             );
+            let logs_shares = !members.is_empty()
+                && members
+                    .iter()
+                    .all(|member| has(logs_share_updates_key(*member)));
+            shard.set_share_logging(logs_shares);
+            share_logging += u64::from(logs_shares);
             stamping += u64::from(all_read && clock_on);
         }
         STAMPING_SHARDS.store(stamping, std::sync::atomic::Ordering::Relaxed);
+        SHARE_LOGGING_SHARDS.store(share_logging, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

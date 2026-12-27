@@ -13,6 +13,9 @@ partition leader. ADR 0026; Kafka 4.4.0's rules, with citations, are in
   entry. A failed write drops the share-partition, which is then rebuilt
   from the log (ADR 0026, "Logging"). Acquisitions and renews are never
   logged.
+- `Logged` is what the WAL keeps: the start offset and every range a
+  logged change set. `restore` rebuilds a share-partition from it with
+  nothing acquired, as Kafka does after a failover.
 - State is runs of offsets, never one entry per offset. Runs split only
   where a request names an offset. A share-partition holds at most
   `max_runs` runs of about 64 bytes; an ack past that is refused. Sessions

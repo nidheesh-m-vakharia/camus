@@ -146,9 +146,11 @@ always Kafka's exact placement; clients do not depend on it. A share
 consumer finds its coordinator with key type 0; key type 2 still answers
 `INVALID_REQUEST`, as Camus has no share coordinator. `ShareFetch`
 and `ShareAcknowledge` are built but not advertised: they are served only
-with `CAMUS_SHARE_FETCH_PREVIEW=1`, and share state stays in memory until
-ADR 0026 step 2b logs it, so a restart or leader change forgets
-acquisitions and acknowledgements. The share offset APIs are not served
+with `CAMUS_SHARE_FETCH_PREVIEW=1`. On `wal` topics, acknowledgements,
+releases and lock expiries are logged in the WAL shard and answered after a
+majority fsync, so a restart or leader change keeps them, as in Kafka. On
+`r2` topics share state still stays in memory, until the second part of ADR
+0026 step 2b. The share offset APIs are not served
 yet. Without the preview, a share consumer joins and is described, but
 reads nothing.
 Group configs (`DescribeConfigs`, `IncrementalAlterConfigs`, and

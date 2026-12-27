@@ -287,6 +287,22 @@ pub enum Command {
         /// The term the stamps were taken in.
         term: u64,
     },
+    /// A share-partition's logged changes (ADR 0026, step 2b): acks,
+    /// releases and lock expiries, each range with its state and delivery
+    /// count, and the start offset they leave. Written only once every
+    /// member reads it, since an older voter would stop at it.
+    ShareUpdate {
+        /// Share group.
+        group: String,
+        /// Topic id.
+        topic_id: [u8; 16],
+        /// Partition.
+        partition: i32,
+        /// The share-partition start offset after these changes.
+        start: i64,
+        /// The changed ranges.
+        ranges: Vec<camus_share::LoggedRange>,
+    },
 }
 
 /// One produce batch, before offsets are assigned.
@@ -396,6 +412,21 @@ pub struct Shard {
     /// Whether every member reads `StampedTermAppends`. Off until the owner
     /// says so; shared with the commit loop.
     stamp_terms: Arc<AtomicBool>,
+    /// Whether every member reads `ShareUpdate`. Off until the owner says
+    /// so.
+    share_logging: AtomicBool,
+}
+
+/// A queued share update (ADR 0026, step 2b): resolves once its entry
+/// commits on a majority and is applied here.
+pub struct SharePending(
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Response, WriteError>> + Send>>,
+);
+
+impl SharePending {
+    pub async fn wait(self) -> Result<Response, WriteError> {
+        self.0.await
+    }
 }
 
 /// The stamps of entries the committer has proposed and not yet seen
@@ -918,6 +949,7 @@ impl Shard {
             stamping,
             proposed,
             stamp_terms,
+            share_logging: AtomicBool::new(false),
         })
     }
 
@@ -1203,6 +1235,74 @@ impl Shard {
 
     fn classify(&self, err: RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>) -> WriteError {
         classify(&self.raft, &self.storage_failed, err)
+    }
+
+    /// Log share updates, or not. The owner turns this on only while every
+    /// member reads `ShareUpdate`.
+    pub fn set_share_logging(&self, on: bool) {
+        self.share_logging.store(on, Ordering::Release);
+    }
+
+    /// Whether share updates are logged here (ADR 0026, step 2b).
+    pub fn share_logging(&self) -> bool {
+        self.share_logging.load(Ordering::Acquire)
+    }
+
+    /// Queue a share update and return once it is in the Raft queue, in the
+    /// order of calls: updates from one caller reach the log in the order
+    /// they were queued. Wait on the result for the commit.
+    pub async fn submit_share(
+        &self,
+        group: String,
+        topic_id: [u8; 16],
+        partition: i32,
+        start: i64,
+        ranges: Vec<camus_share::LoggedRange>,
+    ) -> Result<SharePending, WriteError> {
+        if !self.share_logging() {
+            return Err(WriteError::Other(anyhow::anyhow!(
+                "share updates are not logged on this shard yet"
+            )));
+        }
+        if !self.is_leader() {
+            return Err(WriteError::NotLeader);
+        }
+        let command = Command::ShareUpdate {
+            group,
+            topic_id,
+            partition,
+            start,
+            ranges,
+        };
+        let failed = Arc::clone(&self.storage_failed);
+        let receiver = match self.raft.client_write_ff(command).await {
+            Ok(receiver) => receiver,
+            Err(_) if storage_has_failed(&self.raft, &failed) => return Err(WriteError::Storage),
+            Err(err) => return Err(WriteError::Other(err.into())),
+        };
+        Ok(SharePending(Box::pin(async move {
+            match receiver.await {
+                Ok(Ok(written)) => Ok(written.data),
+                Ok(Err(ClientWriteError::ForwardToLeader(_))) => Err(WriteError::NotLeader),
+                Ok(Err(err)) => Err(WriteError::Other(err.into())),
+                Err(_) => Err(WriteError::Other(anyhow::anyhow!("wal shard stopped"))),
+            }
+        })))
+    }
+
+    /// A share-partition's logged state, read on the leader once its
+    /// leadership is confirmed, so every committed update is in it.
+    /// `None` when nothing is logged, or this broker does not lead.
+    pub async fn share_state(
+        &self,
+        group: &str,
+        topic_id: &[u8; 16],
+        partition: i32,
+    ) -> Result<Option<camus_share::Logged>, WriteError> {
+        camus_raft::read::ensure_linearizable(&self.raft, camus_raft::read::read_patience())
+            .await
+            .map_err(|_| WriteError::NotLeader)?;
+        Ok(self.machine.share_state(group, topic_id, partition))
     }
 
     /// Drop published batches and return the log index of that commit.
@@ -1998,6 +2098,27 @@ mod tests {
         set(2_900, 3_000)?;
         shard.set_stamping(false);
         assert_eq!(shard.frontier().await, None, "not stamping");
+        Ok(())
+    }
+
+    #[test]
+    fn share_updates_keep_their_log_position() -> anyhow::Result<()> {
+        let command = Command::ShareUpdate {
+            group: "workers".into(),
+            topic_id: [7; 16],
+            partition: 2,
+            start: 10,
+            ranges: vec![camus_share::LoggedRange {
+                first: 10,
+                last: 12,
+                state: 2,
+                count: 1,
+            }],
+        };
+        let bytes = camus_raft::codec::encode(&command)?;
+        assert_eq!(bytes.first(), Some(&7));
+        let back: Command = camus_raft::codec::decode(&bytes)?;
+        assert_eq!(back, command);
         Ok(())
     }
 

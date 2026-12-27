@@ -29,7 +29,7 @@
 //!   here is evicted to make room.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -50,8 +50,8 @@ use camus_protocol::messages::{
 };
 use camus_protocol::protocol::{Decodable, StrBytes};
 use camus_share::{
-    validate_acks, AckBatch, AckContext, AcquireMode, FetchContext, Limits, LogBatch, SessionKey,
-    Sessions, SharePartition,
+    validate_acks, AckBatch, AckContext, AcquireMode, FetchContext, Limits, LogBatch, LoggedRange,
+    SessionKey, Sessions, SharePartition, Update,
 };
 use uuid::Uuid;
 
@@ -66,6 +66,7 @@ const GROUP_AUTHORIZATION_FAILED: i16 = 30;
 const INVALID_REQUEST: i16 = 42;
 const UNKNOWN_TOPIC_ID: i16 = 100;
 const OFFSET_OUT_OF_RANGE: i16 = 1;
+const UNKNOWN_SERVER_ERROR: i16 = -1;
 
 /// `group.share.max.share.sessions`, Kafka's default.
 pub(super) const MAX_SESSIONS: usize = 2000;
@@ -96,13 +97,58 @@ type Key = (String, Uuid, i32);
 type AckOutcome = (camus_share::Partition, i16, Option<(i32, i32)>);
 type Shared = Arc<Entry>;
 
-/// One share-partition with its fetch lock.
+/// One share-partition with its fetch lock and its log progress.
 pub(super) struct Entry {
     state: tokio::sync::Mutex<SharePartition>,
     /// Held by the one fetch reading this share-partition.
     fetching: AtomicBool,
     /// The partition's leader epoch when this was built.
     epoch: i32,
+    /// Updates queued to the WAL so far, numbered from 1. Bumped under the
+    /// state lock, in the order they were queued.
+    queued: AtomicU64,
+    /// The highest update known committed, and the code of a failed one.
+    /// After a failure the share-partition is rebuilt from the log.
+    logged: tokio::sync::watch::Sender<(u64, Option<i16>)>,
+}
+
+impl Entry {
+    fn new(state: SharePartition, epoch: i32) -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(state),
+            fetching: AtomicBool::new(false),
+            epoch,
+            queued: AtomicU64::new(0),
+            logged: tokio::sync::watch::Sender::new((0, None)),
+        }
+    }
+
+    /// A logged update failed: rebuild this from the log before using it.
+    fn failed(&self) -> bool {
+        self.logged.borrow().1.is_some()
+    }
+
+    /// Wait for update `seq` to commit.
+    async fn committed(&self, seq: u64) -> Result<(), i16> {
+        let mut progress = self.logged.subscribe();
+        let seen = progress
+            .wait_for(|(committed, failed)| *committed >= seq || failed.is_some())
+            .await
+            .map_err(|_| UNKNOWN_SERVER_ERROR)?;
+        match *seen {
+            (committed, _) if committed >= seq => Ok(()),
+            (_, Some(code)) => Err(code),
+            _ => Err(UNKNOWN_SERVER_ERROR),
+        }
+    }
+}
+
+/// The partition code for a failed share update.
+fn write_code(err: &camus_wal::WriteError) -> i16 {
+    match err {
+        camus_wal::WriteError::NotLeader => NOT_LEADER_OR_FOLLOWER,
+        _ => UNKNOWN_SERVER_ERROR,
+    }
 }
 
 /// Releases a share-partition's fetch lock when dropped.
@@ -317,8 +363,10 @@ impl Kafka {
         }
     }
 
-    /// `group`'s share-partition for a partition, created at the offset
-    /// `share.auto.offset.reset` gives when missing (section 3.6).
+    /// `group`'s share-partition for a partition. When it is missing, or a
+    /// logged update failed, it is rebuilt from the WAL's logged state, or
+    /// created at the offset `share.auto.offset.reset` gives when nothing is
+    /// logged (sections 3.6, 6.1).
     async fn share_partition(
         &self,
         group: &str,
@@ -330,27 +378,40 @@ impl Kafka {
         let key: Key = (group.to_string(), topic_id, partition);
         let epoch = self.partition_epoch(topic, partition);
         if let Some(found) = self.share.get(&key) {
-            if found.epoch == epoch {
+            if found.epoch == epoch && !found.failed() {
                 return Ok(found);
             }
-            // The leader moved since: rebuild from the current log.
+            // The leader moved since, or a write failed: rebuild.
             self.share.drop_key(&key);
         }
-        let timestamp = match settings.reset {
-            OffsetReset::Earliest => -2,
-            OffsetReset::Latest => -1,
-            OffsetReset::ByDuration(ms) => now_ms().saturating_sub(ms),
+        let logged = match self.share_shard(topic, partition) {
+            Some(shard) => shard
+                .share_state(group, topic_id.as_bytes(), partition)
+                .await
+                .map_err(|err| write_code(&err))?,
+            None => None,
         };
-        // Latest is the high watermark even for read_committed groups.
-        let mut row = self
-            .list_one(Some(topic), partition, -1, timestamp, 0)
-            .await;
-        if row.error_code == 0 && row.offset < 0 {
-            row = self.list_one(Some(topic), partition, -1, -1, 0).await;
-        }
-        if row.error_code != 0 {
-            return Err(row.error_code);
-        }
+        let state = match logged {
+            Some(logged) => logged.restore(),
+            None => {
+                let timestamp = match settings.reset {
+                    OffsetReset::Earliest => -2,
+                    OffsetReset::Latest => -1,
+                    OffsetReset::ByDuration(ms) => now_ms().saturating_sub(ms),
+                };
+                // Latest is the high watermark even for read_committed groups.
+                let mut row = self
+                    .list_one(Some(topic), partition, -1, timestamp, 0)
+                    .await;
+                if row.error_code == 0 && row.offset < 0 {
+                    row = self.list_one(Some(topic), partition, -1, -1, 0).await;
+                }
+                if row.error_code != 0 {
+                    return Err(row.error_code);
+                }
+                SharePartition::new(row.offset)
+            }
+        };
         self.share.make_room();
         let mut partitions = self
             .share
@@ -358,20 +419,113 @@ impl Kafka {
             .lock()
             .map_err(|_| LEADER_NOT_AVAILABLE)?;
         if let Some(found) = partitions.get(&key) {
-            if found.epoch == epoch {
+            if found.epoch == epoch && !found.failed() {
                 return Ok(Arc::clone(found));
             }
         }
         if partitions.len() >= MAX_SHARE_PARTITIONS && !partitions.contains_key(&key) {
             return Err(LEADER_NOT_AVAILABLE);
         }
-        let created: Shared = Arc::new(Entry {
-            state: tokio::sync::Mutex::new(SharePartition::new(row.offset)),
-            fetching: AtomicBool::new(false),
-            epoch,
-        });
+        let created: Shared = Arc::new(Entry::new(state, epoch));
         partitions.insert(key, Arc::clone(&created));
         Ok(created)
+    }
+
+    /// The WAL shard that logs this partition's share updates: a `wal`
+    /// topic's shard, once every member reads them. `None` means share
+    /// state stays in memory, as in the preview.
+    fn share_shard(&self, topic: &Topic, partition: i32) -> Option<Arc<camus_wal::Shard>> {
+        if topic.durability != "wal" {
+            return None;
+        }
+        self.wal_of(topic, partition)
+            .filter(|shard| shard.share_logging())
+    }
+
+    /// Queue `update` to the WAL and apply it, while the caller holds the
+    /// share-partition's state (ADR 0026, "Logging"). Returns the update's
+    /// number to wait on, or `None` when nothing was logged. A failed queue
+    /// leaves the state as it was, unless `keep` says to apply it anyway,
+    /// as Kafka keeps a lock expiry whose write failed.
+    #[allow(clippy::too_many_arguments)]
+    async fn share_log(
+        &self,
+        entry: &Shared,
+        state: &mut SharePartition,
+        topic: &Topic,
+        group: &str,
+        topic_id: Uuid,
+        partition: i32,
+        update: Update,
+        keep: bool,
+    ) -> Result<Option<u64>, i16> {
+        let shard = match self.share_shard(topic, partition) {
+            Some(shard) if !update.changes.is_empty() => shard,
+            _ => {
+                state.apply(update);
+                return Ok(None);
+            }
+        };
+        let ranges: Vec<LoggedRange> = update.changes.iter().map(LoggedRange::from).collect();
+        let queued = shard
+            .submit_share(
+                group.to_string(),
+                *topic_id.as_bytes(),
+                partition,
+                update.start,
+                ranges,
+            )
+            .await;
+        let pending = match queued {
+            Ok(pending) => pending,
+            Err(err) => {
+                if keep {
+                    state.apply(update);
+                }
+                return Err(write_code(&err));
+            }
+        };
+        state.apply(update);
+        let seq = entry.queued.fetch_add(1, Ordering::AcqRel) + 1;
+        // Waited on in its own task, so a caller that goes away cannot leave
+        // a fetch waiting on this update forever.
+        let progress = Arc::clone(entry);
+        tokio::spawn(async move {
+            let outcome = match pending.wait().await {
+                Ok(response) if response.error_code == 0 => Ok(()),
+                Ok(response) => Err(response.error_code),
+                Err(err) => Err(write_code(&err)),
+            };
+            progress
+                .logged
+                .send_modify(|(committed, failed)| match outcome {
+                    Ok(()) => *committed = (*committed).max(seq),
+                    Err(code) => *failed = Some(code),
+                });
+        });
+        Ok(Some(seq))
+    }
+
+    /// Lock timeouts due by now, logged and applied (section 3.8).
+    async fn share_expire(
+        &self,
+        entry: &Shared,
+        state: &mut SharePartition,
+        topic: &Topic,
+        group: &str,
+        topic_id: Uuid,
+        partition: i32,
+        settings: &GroupShare,
+    ) {
+        if let Some(expired) = state.expire(&settings.limits, Instant::now()) {
+            // A failed write is logged on the next update that succeeds, or
+            // the share-partition is rebuilt; the expiry stands meanwhile.
+            let _ = self
+                .share_log(
+                    entry, state, topic, group, topic_id, partition, expired, true,
+                )
+                .await;
+        }
     }
 
     /// Apply one partition's acknowledgements (sections 2.3–2.5). `Ok`
@@ -406,18 +560,32 @@ impl Kafka {
             return Err((UNKNOWN_TOPIC_OR_PARTITION, None));
         }
         let shared = match self.share.get(&key) {
-            Some(shared) if shared.epoch == self.partition_epoch(&topic, partition) => shared,
+            Some(shared)
+                if shared.epoch == self.partition_epoch(&topic, partition) && !shared.failed() =>
+            {
+                shared
+            }
             _ => return Err((UNKNOWN_TOPIC_OR_PARTITION, None)),
         };
-        let mut state = shared.state.lock().await;
-        let now = Instant::now();
-        if let Some(expired) = state.expire(&settings.limits, now) {
-            state.apply(expired);
+        let seq = {
+            let mut state = shared.state.lock().await;
+            self.share_expire(
+                &shared, &mut state, &topic, group, topic_id, partition, settings,
+            )
+            .await;
+            let update = state
+                .acknowledge(member, acks, &settings.limits, Instant::now())
+                .map_err(|code| (code, None))?;
+            self.share_log(
+                &shared, &mut state, &topic, group, topic_id, partition, update, false,
+            )
+            .await
+            .map_err(|code| (code, None))?
+        };
+        // Answered once the acks are on a WAL majority (ADR 0005).
+        if let Some(seq) = seq {
+            shared.committed(seq).await.map_err(|code| (code, None))?;
         }
-        let update = state
-            .acknowledge(member, acks, &settings.limits, now)
-            .map_err(|code| (code, None))?;
-        state.apply(update);
         Ok(())
     }
 
@@ -468,9 +636,10 @@ impl Kafka {
         let _reading = FetchLock(&shared.fetching);
         let from = {
             let mut state = shared.state.lock().await;
-            if let Some(expired) = state.expire(&settings.limits, Instant::now()) {
-                state.apply(expired);
-            }
+            self.share_expire(
+                &shared, &mut state, topic, group, topic_id, partition, settings,
+            )
+            .await;
             if !state.can_acquire(&settings.limits) {
                 return None;
             }
@@ -535,10 +704,21 @@ impl Kafka {
             &settings.limits,
             Instant::now(),
         );
+        // Every update queued so far, which may have freed these records.
+        let barrier = shared.queued.load(Ordering::Acquire);
         drop(state);
         let (Some(first), Some(last)) = (acquired.first(), acquired.last()) else {
             return Some(Fetched::empty(row));
         };
+        // No record goes out before the release or expiry that freed it is
+        // durable (ADR 0026, "Logging"). If that write failed, these stay
+        // with the share-partition, which is rebuilt from the log.
+        if barrier > 0 {
+            if let Err(code) = shared.committed(barrier).await {
+                row.error_code = code;
+                return Some(Fetched::empty(row));
+            }
+        }
         row.records = slice_records(&records, &infos, first.first, last.last);
         let count = acquired
             .iter()
@@ -561,17 +741,36 @@ impl Kafka {
     }
 
     /// Return `member`'s records on `partitions` as its session ends
-    /// (sections 1.6, 3.10). The share-partitions stay, so the group carries
-    /// on where it was; Kafka reloads them from its persister instead.
+    /// (sections 1.6, 3.10), logged. The share-partitions stay, so the
+    /// group carries on where it was.
     async fn share_release(&self, key: &SessionKey, partitions: Vec<camus_share::Partition>) {
         let settings = self.group_share(&key.group);
         for (topic_id, partition) in partitions {
             let Some(shared) = self.share.get(&(key.group.clone(), topic_id, partition)) else {
                 continue;
             };
-            let mut state = shared.state.lock().await;
-            if let Some(update) = state.release_member(&key.member, &settings.limits) {
-                state.apply(update);
+            let Some(topic) = self
+                .topic_name_by_id(&topic_id)
+                .and_then(|name| self.topic(&name))
+            else {
+                continue;
+            };
+            let seq = {
+                let mut state = shared.state.lock().await;
+                match state.release_member(&key.member, &settings.limits) {
+                    Some(update) => self
+                        .share_log(
+                            &shared, &mut state, &topic, &key.group, topic_id, partition, update,
+                            false,
+                        )
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                }
+            };
+            if let Some(seq) = seq {
+                let _ = shared.committed(seq).await;
             }
         }
     }
