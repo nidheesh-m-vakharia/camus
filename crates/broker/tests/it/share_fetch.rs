@@ -46,9 +46,18 @@ const SHARE_SESSION_NOT_FOUND: i16 = 122;
 const INVALID_SHARE_SESSION_EPOCH: i16 = 123;
 const NOT_LEADER_OR_FOLLOWER: i16 = 6;
 const UNKNOWN_TOPIC_ID: i16 = 100;
+const LEADER_NOT_AVAILABLE: i16 = 5;
 
 fn preview() -> Opts {
     Opts::default().env("CAMUS_SHARE_FETCH_PREVIEW", "1")
+}
+
+/// One broker with the preview on, once its shard logs share updates: until
+/// then a `wal` topic answers LEADER_NOT_AVAILABLE, which clients retry.
+fn logged_single(dir: &std::path::Path) -> Result<Node, Box<dyn std::error::Error>> {
+    let node = single(dir, preview());
+    wait_share_logging(&node)?;
+    Ok(node)
 }
 
 fn topic_id(addr: &str) -> Result<Uuid, Box<dyn std::error::Error>> {
@@ -204,7 +213,7 @@ fn fetch_until(
 #[test]
 fn members_acquire_acknowledge_and_redeliver_records() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let node = single(dir.path(), preview());
+    let node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
 
@@ -262,7 +271,7 @@ fn members_acquire_acknowledge_and_redeliver_records() -> TestResult {
 #[test]
 fn share_sessions_check_their_epochs() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let node = single(dir.path(), preview());
+    let node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
     let mut member = Member::new(&addr, "member-a");
@@ -286,7 +295,7 @@ fn share_sessions_check_their_epochs() -> TestResult {
 fn share_fetch_stays_unadvertised() -> TestResult {
     // With the preview on, it is served but not listed.
     let dir = tempfile::tempdir()?;
-    let node = single(dir.path(), preview());
+    let node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let mut stream = connect(&addr);
     send(
@@ -357,7 +366,7 @@ fn set_group_config(
 #[test]
 fn a_record_whose_lock_runs_out_is_delivered_again() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let node = single(dir.path(), preview());
+    let node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
     set_group_config(&addr, "share.record.lock.duration.ms", "15000")?;
@@ -392,7 +401,7 @@ fn a_record_whose_lock_runs_out_is_delivered_again() -> TestResult {
 #[test]
 fn a_group_that_reconnects_carries_on_where_it_was() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let node = single(dir.path(), preview());
+    let node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
     let mut a = Member::new(&addr, "member-a");
@@ -420,7 +429,7 @@ fn a_group_that_reconnects_carries_on_where_it_was() -> TestResult {
 #[test]
 fn a_fetch_waits_for_records_and_answers_when_one_arrives() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let node = single(dir.path(), preview());
+    let node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
     let mut a = Member::new(&addr, "member-a");
@@ -453,7 +462,7 @@ fn a_fetch_waits_for_records_and_answers_when_one_arrives() -> TestResult {
 #[test]
 fn an_unknown_topic_does_not_end_the_wait() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let node = single(dir.path(), preview());
+    let node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
     let mut stream = connect(&addr);
@@ -507,6 +516,9 @@ fn a_broker_that_does_not_lead_names_the_leader() -> TestResult {
         .find(|node| node.id == meta)
         .ok_or("no metadata leader")?;
     create_wal_topic(&kafka_addr(controller));
+    for node in &nodes {
+        wait_share_logging(node)?;
+    }
     let (leader, leader_addr) = partition_leader(&kafka_addr(&nodes[0]), None);
     let topic = topic_id(&leader_addr)?;
     let follower = nodes
@@ -592,8 +604,7 @@ fn settle_three(addr: &str, topic: Uuid) -> TestResult {
 #[test]
 fn acknowledgements_survive_a_restart() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let mut node = single(dir.path(), preview());
-    wait_share_logging(&node)?;
+    let mut node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
     settle_three(&addr, topic)?;
@@ -648,5 +659,29 @@ fn a_new_shard_leader_rebuilds_share_state_from_the_wal() -> TestResult {
         fetch_until(&mut c, topic, Duration::from_secs(15))?,
         vec![(1, 1, 2)]
     );
+    Ok(())
+}
+
+/// While a shard does not log share updates, as when a member is on an
+/// older release, a `wal` topic is refused with a retriable error rather
+/// than served from memory, which a restart would forget.
+#[test]
+fn a_wal_topic_is_refused_until_its_shard_logs_share_updates() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = single(
+        dir.path(),
+        preview().env("CAMUS_FAILPOINT", "no-stamp-capability"),
+    );
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    let mut a = Member::new(&addr, "member-a");
+    let response = a.fetch(topic, &[], 0);
+    assert_eq!(response.error_code, 0);
+    let code = response
+        .responses
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .map(|partition| partition.error_code);
+    assert_eq!(code, Some(LEADER_NOT_AVAILABLE));
     Ok(())
 }

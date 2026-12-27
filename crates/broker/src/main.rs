@@ -941,8 +941,6 @@ fn reads_stamped_objects_key(node: NodeId) -> String {
     format!("capability/reads-stamped-objects/{node}")
 }
 
-/// Metadata key a broker writes once it reads WAL `StampedTermAppends` and
-/// applies metadata `StampExtentsAt` (ADR 0018, phase 3).
 /// This broker applies `ShareUpdate` WAL entries (ADR 0026, step 2b). A
 /// shard logs share updates only once every member has said so: a member on
 /// an older release would stop replicating at the first one.
@@ -950,6 +948,8 @@ fn logs_share_updates_key(node: NodeId) -> String {
     format!("capability/logs-share-updates/{node}")
 }
 
+/// Metadata key a broker writes once it reads WAL `StampedTermAppends` and
+/// applies metadata `StampExtentsAt` (ADR 0018, phase 3).
 fn reads_stamp_terms_key(node: NodeId) -> String {
     format!("capability/reads-stamp-terms/{node}")
 }

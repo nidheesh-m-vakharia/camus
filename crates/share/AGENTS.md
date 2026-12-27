@@ -21,4 +21,4 @@ partition leader. ADR 0026; Kafka 4.4.0's rules, with citations, are in
   `max_runs` runs of about 64 bytes; an ack past that is refused. Sessions
   are capped by count and by partitions per session. The broker caps how
   many share-partitions exist.
-- Tests: `tests/partition.rs`, `tests/sessions.rs`.
+- Tests: `tests/partition.rs`, `tests/sessions.rs`, `tests/logged.rs`.

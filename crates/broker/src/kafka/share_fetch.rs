@@ -28,7 +28,7 @@
 //!   `camus_share::max_runs`. At the cap, one whose group has no session
 //!   here is evicted to make room.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -67,6 +67,7 @@ const INVALID_REQUEST: i16 = 42;
 const UNKNOWN_TOPIC_ID: i16 = 100;
 const OFFSET_OUT_OF_RANGE: i16 = 1;
 const UNKNOWN_SERVER_ERROR: i16 = -1;
+const REQUEST_TIMED_OUT: i16 = 7;
 
 /// `group.share.max.share.sessions`, Kafka's default.
 pub(super) const MAX_SESSIONS: usize = 2000;
@@ -104,41 +105,97 @@ pub(super) struct Entry {
     fetching: AtomicBool,
     /// The partition's leader epoch when this was built.
     epoch: i32,
+    /// The WAL shard's Raft term when this was built, 0 for an `r2` topic.
+    /// Under another term this may be stale, so it logs nothing and is
+    /// rebuilt from the log.
+    term: u64,
     /// Updates queued to the WAL so far, numbered from 1. Bumped under the
     /// state lock, in the order they were queued.
     queued: AtomicU64,
-    /// The highest update known committed, and the code of a failed one.
-    /// After a failure the share-partition is rebuilt from the log.
-    logged: tokio::sync::watch::Sender<(u64, Option<i16>)>,
+    /// Which queued updates committed, and the first that failed.
+    logged: tokio::sync::watch::Sender<Progress>,
 }
 
+/// Which of a share-partition's queued updates are known committed.
+#[derive(Debug, Default)]
+pub(super) struct Progress {
+    /// Every update up to this one committed.
+    committed_through: u64,
+    /// Committed updates past a gap, waiting for the ones before them. At
+    /// most [`MAX_UPDATES_IN_FLIGHT`].
+    ahead: BTreeSet<u64>,
+    /// The first update that failed, and its code. Nothing at or past it
+    /// counts as committed, and the share-partition is rebuilt.
+    failed: Option<(u64, i16)>,
+}
+
+impl Progress {
+    fn committed(&mut self, seq: u64) {
+        if seq <= self.committed_through {
+            return;
+        }
+        self.ahead.insert(seq);
+        while self.ahead.remove(&(self.committed_through + 1)) {
+            self.committed_through += 1;
+        }
+    }
+
+    fn fail(&mut self, seq: u64, code: i16) {
+        if self.failed.is_none_or(|(first, _)| seq < first) {
+            self.failed = Some((seq, code));
+        }
+    }
+
+    /// Whether every update up to `seq` committed: `Some(Ok)`, or one of
+    /// them failed: `Some(Err)`. `None` while that is not known yet.
+    fn outcome(&self, seq: u64) -> Option<Result<(), i16>> {
+        if let Some((first, code)) = self.failed {
+            if first <= seq {
+                return Some(Err(code));
+            }
+        }
+        (self.committed_through >= seq).then_some(Ok(()))
+    }
+}
+
+/// Most updates a share-partition has queued and not seen committed. Past
+/// it, new ones are refused with a retriable error until the WAL catches
+/// up, so a shard without a quorum cannot pile up waiting tasks.
+const MAX_UPDATES_IN_FLIGHT: u64 = 1024;
+
+/// How long a reply waits for its update to commit before it answers
+/// `REQUEST_TIMED_OUT`, as a produce does without a quorum.
+const COMMIT_WAIT: Duration = Duration::from_secs(15);
+
 impl Entry {
-    fn new(state: SharePartition, epoch: i32) -> Self {
+    fn new(state: SharePartition, epoch: i32, term: u64) -> Self {
         Self {
             state: tokio::sync::Mutex::new(state),
             fetching: AtomicBool::new(false),
             epoch,
+            term,
             queued: AtomicU64::new(0),
-            logged: tokio::sync::watch::Sender::new((0, None)),
+            logged: tokio::sync::watch::Sender::new(Progress::default()),
         }
     }
 
     /// A logged update failed: rebuild this from the log before using it.
     fn failed(&self) -> bool {
-        self.logged.borrow().1.is_some()
+        self.logged.borrow().failed.is_some()
     }
 
-    /// Wait for update `seq` to commit.
+    /// Wait until every update up to `seq` has committed.
     async fn committed(&self, seq: u64) -> Result<(), i16> {
         let mut progress = self.logged.subscribe();
-        let seen = progress
-            .wait_for(|(committed, failed)| *committed >= seq || failed.is_some())
-            .await
-            .map_err(|_| UNKNOWN_SERVER_ERROR)?;
-        match *seen {
-            (committed, _) if committed >= seq => Ok(()),
-            (_, Some(code)) => Err(code),
-            _ => Err(UNKNOWN_SERVER_ERROR),
+        let waited = tokio::time::timeout(
+            COMMIT_WAIT,
+            progress.wait_for(|progress| progress.outcome(seq).is_some()),
+        )
+        .await;
+        match waited {
+            Ok(Ok(seen)) => seen.outcome(seq).unwrap_or(Err(UNKNOWN_SERVER_ERROR)),
+            Ok(Err(_)) => Err(UNKNOWN_SERVER_ERROR),
+            Err(_) => Err(REQUEST_TIMED_OUT),
         }
     }
 }
@@ -376,15 +433,17 @@ impl Kafka {
         settings: &GroupShare,
     ) -> Result<Shared, i16> {
         let key: Key = (group.to_string(), topic_id, partition);
-        let epoch = self.partition_epoch(topic, partition);
+        let shard = self.share_shard(topic, partition)?;
         if let Some(found) = self.share.get(&key) {
-            if found.epoch == epoch && !found.failed() {
+            if self.share_current(&found, topic, partition) {
                 return Ok(found);
             }
             // The leader moved since, or a write failed: rebuild.
             self.share.drop_key(&key);
         }
-        let logged = match self.share_shard(topic, partition) {
+        let epoch = self.partition_epoch(topic, partition);
+        let term = shard.as_ref().map_or(0, |shard| shard.term());
+        let logged = match &shard {
             Some(shard) => shard
                 .share_state(group, topic_id.as_bytes(), partition)
                 .await
@@ -419,27 +478,48 @@ impl Kafka {
             .lock()
             .map_err(|_| LEADER_NOT_AVAILABLE)?;
         if let Some(found) = partitions.get(&key) {
-            if found.epoch == epoch && !found.failed() {
+            if found.epoch == epoch && found.term == term && !found.failed() {
                 return Ok(Arc::clone(found));
             }
         }
         if partitions.len() >= MAX_SHARE_PARTITIONS && !partitions.contains_key(&key) {
             return Err(LEADER_NOT_AVAILABLE);
         }
-        let created: Shared = Arc::new(Entry::new(state, epoch));
+        let created: Shared = Arc::new(Entry::new(state, epoch, term));
         partitions.insert(key, Arc::clone(&created));
         Ok(created)
     }
 
-    /// The WAL shard that logs this partition's share updates: a `wal`
-    /// topic's shard, once every member reads them. `None` means share
-    /// state stays in memory, as in the preview.
-    fn share_shard(&self, topic: &Topic, partition: i32) -> Option<Arc<camus_wal::Shard>> {
+    /// The WAL shard that logs this partition's share updates. `Ok(None)`
+    /// for an `r2` topic, whose share state stays in memory for now. A
+    /// `wal` topic whose shard does not log share updates yet, after a
+    /// restart or while a member is on an older release, is refused with a
+    /// retriable error: its state is never kept unlogged.
+    fn share_shard(
+        &self,
+        topic: &Topic,
+        partition: i32,
+    ) -> Result<Option<Arc<camus_wal::Shard>>, i16> {
         if topic.durability != "wal" {
-            return None;
+            return Ok(None);
         }
-        self.wal_of(topic, partition)
-            .filter(|shard| shard.share_logging())
+        match self.wal_of(topic, partition) {
+            Some(shard) if shard.share_logging() => Ok(Some(shard)),
+            Some(_) => Err(LEADER_NOT_AVAILABLE),
+            None => Err(NOT_LEADER_OR_FOLLOWER),
+        }
+    }
+
+    /// Whether `entry` still describes the partition: built under its
+    /// leader epoch and its shard's term, with no failed update.
+    fn share_current(&self, entry: &Entry, topic: &Topic, partition: i32) -> bool {
+        let term = match self.share_shard(topic, partition) {
+            Ok(shard) => shard.map_or(0, |shard| shard.term()),
+            Err(_) => return false,
+        };
+        entry.epoch == self.partition_epoch(topic, partition)
+            && entry.term == term
+            && !entry.failed()
     }
 
     /// Queue `update` to the WAL and apply it, while the caller holds the
@@ -459,13 +539,52 @@ impl Kafka {
         update: Update,
         keep: bool,
     ) -> Result<Option<u64>, i16> {
+        if update.changes.is_empty() {
+            // Nothing to log: a renew restarts locks only.
+            return if state.apply(update) {
+                Ok(None)
+            } else {
+                Err(UNKNOWN_SERVER_ERROR)
+            };
+        }
         let shard = match self.share_shard(topic, partition) {
-            Some(shard) if !update.changes.is_empty() => shard,
-            _ => {
-                state.apply(update);
-                return Ok(None);
+            Ok(Some(shard)) => shard,
+            Ok(None) => {
+                return if state.apply(update) {
+                    Ok(None)
+                } else {
+                    Err(UNKNOWN_SERVER_ERROR)
+                };
+            }
+            Err(code) => {
+                if keep {
+                    state.apply(update);
+                }
+                return Err(code);
             }
         };
+        // Built under another term, this state may be stale: log nothing
+        // from it, and rebuild it from the log.
+        let stale = entry.term != shard.term();
+        let in_flight = entry
+            .queued
+            .load(Ordering::Acquire)
+            .saturating_sub(entry.logged.borrow().committed_through);
+        if stale || in_flight >= MAX_UPDATES_IN_FLIGHT {
+            if stale {
+                entry
+                    .logged
+                    .send_modify(|progress| progress.fail(0, NOT_LEADER_OR_FOLLOWER));
+            }
+            if keep {
+                state.apply(update);
+            }
+            return Err(if stale {
+                NOT_LEADER_OR_FOLLOWER
+            } else {
+                LEADER_NOT_AVAILABLE
+            });
+        }
         let ranges: Vec<LoggedRange> = update.changes.iter().map(LoggedRange::from).collect();
         let queued = shard
             .submit_share(
@@ -485,8 +604,13 @@ impl Kafka {
                 return Err(write_code(&err));
             }
         };
-        state.apply(update);
         let seq = entry.queued.fetch_add(1, Ordering::AcqRel) + 1;
+        if !state.apply(update) {
+            // The log has it and memory does not: rebuild from the log.
+            entry
+                .logged
+                .send_modify(|progress| progress.fail(seq, UNKNOWN_SERVER_ERROR));
+        }
         // Waited on in its own task, so a caller that goes away cannot leave
         // a fetch waiting on this update forever.
         let progress = Arc::clone(entry);
@@ -496,12 +620,10 @@ impl Kafka {
                 Ok(response) => Err(response.error_code),
                 Err(err) => Err(write_code(&err)),
             };
-            progress
-                .logged
-                .send_modify(|(committed, failed)| match outcome {
-                    Ok(()) => *committed = (*committed).max(seq),
-                    Err(code) => *failed = Some(code),
-                });
+            progress.logged.send_modify(|progress| match outcome {
+                Ok(()) => progress.committed(seq),
+                Err(code) => progress.fail(seq, code),
+            });
         });
         Ok(Some(seq))
     }
@@ -518,8 +640,9 @@ impl Kafka {
         settings: &GroupShare,
     ) {
         if let Some(expired) = state.expire(&settings.limits, Instant::now()) {
-            // A failed write is logged on the next update that succeeds, or
-            // the share-partition is rebuilt; the expiry stands meanwhile.
+            // As in Kafka, an expiry whose write fails still stands here. If
+            // the failure marks the share-partition, it is rebuilt from the
+            // log, without the expiry.
             let _ = self
                 .share_log(
                     entry, state, topic, group, topic_id, partition, expired, true,
@@ -560,11 +683,7 @@ impl Kafka {
             return Err((UNKNOWN_TOPIC_OR_PARTITION, None));
         }
         let shared = match self.share.get(&key) {
-            Some(shared)
-                if shared.epoch == self.partition_epoch(&topic, partition) && !shared.failed() =>
-            {
-                shared
-            }
+            Some(shared) if self.share_current(&shared, &topic, partition) => shared,
             _ => return Err((UNKNOWN_TOPIC_OR_PARTITION, None)),
         };
         let seq = {
@@ -755,22 +874,20 @@ impl Kafka {
             else {
                 continue;
             };
-            let seq = {
-                let mut state = shared.state.lock().await;
-                match state.release_member(&key.member, &settings.limits) {
-                    Some(update) => self
-                        .share_log(
-                            &shared, &mut state, &topic, &key.group, topic_id, partition, update,
-                            false,
-                        )
-                        .await
-                        .ok()
-                        .flatten(),
-                    None => None,
-                }
-            };
-            if let Some(seq) = seq {
-                let _ = shared.committed(seq).await;
+            // Stale state, from before a leader change, must not overwrite
+            // what another leader logged.
+            if !self.share_current(&shared, &topic, partition) {
+                continue;
+            }
+            // Nobody waits for this: a failed write leaves the records
+            // acquired until their locks run out, as in Kafka.
+            let mut state = shared.state.lock().await;
+            if let Some(update) = state.release_member(&key.member, &settings.limits) {
+                let _ = self
+                    .share_log(
+                        &shared, &mut state, &topic, &key.group, topic_id, partition, update, false,
+                    )
+                    .await;
             }
         }
     }
@@ -1280,5 +1397,21 @@ mod tests {
             Some(Bytes::from_static(b"aaaabbbbcccc")),
             "a single batch is returned whole"
         );
+    }
+    #[test]
+    fn a_later_commit_never_hides_an_earlier_failure() {
+        let mut progress = Progress::default();
+        progress.committed(2);
+        assert_eq!(progress.outcome(1), None, "1 is not known yet");
+        assert_eq!(progress.outcome(2), None, "2 waits for 1");
+        progress.fail(1, NOT_LEADER_OR_FOLLOWER);
+        progress.committed(3);
+        assert_eq!(progress.outcome(1), Some(Err(NOT_LEADER_OR_FOLLOWER)));
+        assert_eq!(progress.outcome(3), Some(Err(NOT_LEADER_OR_FOLLOWER)));
+        let mut progress = Progress::default();
+        progress.committed(2);
+        progress.committed(1);
+        assert_eq!(progress.outcome(2), Some(Ok(())));
+        assert!(progress.ahead.is_empty());
     }
 }

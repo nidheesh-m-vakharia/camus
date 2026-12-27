@@ -50,59 +50,75 @@ impl Logged {
         }
     }
 
-    /// Take one logged update: `changes` overwrite the ranges they cover,
-    /// and everything below `start` goes.
+    /// Take one logged update: `changes`, sorted and not overlapping as
+    /// `SharePartition` produces them, overwrite the ranges they cover, and
+    /// everything below the start goes. The start only moves forward, as
+    /// Kafka's share coordinator takes the larger one. One pass over both
+    /// lists, since this runs in every replica's apply.
     pub fn apply(&mut self, start: i64, changes: &[LoggedRange]) {
-        let mut ranges = std::mem::take(&mut self.ranges);
-        for change in changes {
-            if change.first > change.last {
-                continue;
-            }
-            let mut kept = Vec::with_capacity(ranges.len() + 2);
-            for range in ranges {
-                if range.last < change.first || range.first > change.last {
-                    kept.push(range);
-                    continue;
-                }
-                if range.first < change.first {
-                    kept.push(LoggedRange {
-                        last: change.first - 1,
-                        ..range
-                    });
-                }
-                if range.last > change.last {
-                    kept.push(LoggedRange {
-                        first: change.last + 1,
-                        ..range
-                    });
-                }
-            }
-            kept.push(*change);
-            kept.sort_by_key(|range| range.first);
-            ranges = kept;
-        }
-        self.start = start;
-        let mut merged: Vec<LoggedRange> = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            if range.last < start {
-                continue;
+        self.start = self.start.max(start);
+        let start = self.start;
+        let mut out: Vec<LoggedRange> = Vec::with_capacity(self.ranges.len() + changes.len());
+        let mut push = |range: LoggedRange| {
+            if range.last < start || range.first > range.last {
+                return;
             }
             let range = LoggedRange {
                 first: range.first.max(start),
                 ..range
             };
-            if let Some(previous) = merged.last_mut() {
+            if let Some(previous) = out.last_mut() {
                 if previous.last + 1 == range.first
                     && previous.state == range.state
                     && previous.count == range.count
                 {
                     previous.last = range.last;
-                    continue;
+                    return;
                 }
             }
-            merged.push(range);
+            out.push(range);
+        };
+        let mut old = std::mem::take(&mut self.ranges).into_iter().peekable();
+        // The part of the current old range not yet emitted.
+        let mut rest: Option<LoggedRange> = None;
+        for change in changes.iter().filter(|change| change.first <= change.last) {
+            loop {
+                let Some(range) = rest.take().or_else(|| old.next()) else {
+                    break;
+                };
+                if range.last < change.first {
+                    push(range);
+                    continue;
+                }
+                if range.first < change.first {
+                    push(LoggedRange {
+                        last: change.first - 1,
+                        ..range
+                    });
+                }
+                if range.last > change.last {
+                    // What is left past the change, which may be all of a
+                    // range that starts after it.
+                    rest = Some(LoggedRange {
+                        first: range.first.max(change.last + 1),
+                        ..range
+                    });
+                    break;
+                }
+                // Wholly covered from here on: dropped.
+                if old.peek().is_none_or(|next| next.first > change.last) {
+                    break;
+                }
+            }
+            push(*change);
         }
-        self.ranges = merged;
+        if let Some(range) = rest {
+            push(range);
+        }
+        for range in old {
+            push(range);
+        }
+        self.ranges = out;
     }
 
     /// The share-partition this describes, with nothing acquired.

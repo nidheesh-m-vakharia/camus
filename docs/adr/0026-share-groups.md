@@ -662,9 +662,34 @@ Step 2b, part 1: share state in the WAL for `wal` topics, 2026-12-27.
     from the log, which is Kafka's rollback.
   - A lock expiry stands even if its write fails, as in Kafka.
 - **Rebuild.** A share-partition missing on the leader, built under an
-  older leader epoch, or marked failed, is rebuilt from the logged state,
-  read after confirming leadership. Only when nothing is logged does it
-  start at `share.auto.offset.reset`.
+  older leader epoch or another WAL term, or marked failed, is rebuilt from
+  the logged state, read after confirming leadership. Only when nothing is
+  logged does it start at `share.auto.offset.reset`.
+- **Fencing.** A share-partition records the shard's Raft term when it is
+  built. Under any other term it logs nothing and is rebuilt. So a broker
+  that loses leadership and wins it back cannot log from stale state over
+  what another leader logged. The logged start only moves forward, as
+  Kafka's share coordinator takes the larger start.
+- **No unlogged state on `wal` topics.** While a shard does not log share
+  updates, just after a restart or while a member is on an older release,
+  a `wal` topic answers `LEADER_NOT_AVAILABLE`, which clients retry. Its
+  state is never kept in memory only. Once a shard has logged share
+  updates, a broker on an older release cannot read that log, as with
+  clock stamps, so do not downgrade past this release.
+- **Commit tracking.** Updates are numbered.
+  - A reply is successful only when every update up to its own has
+    committed, so a later commit never hides an earlier failure after a
+    leader change.
+  - Waits end after 15 seconds with `REQUEST_TIMED_OUT`, as produce does
+    without a quorum.
+  - At most 1,024 updates per share-partition wait for their commit; past
+    that, new ones answer `LEADER_NOT_AVAILABLE`.
+  - Ending a session does not wait for its releases.
+- **Not yet: deleting logged state.** Nothing removes a share-partition's
+  logged state when its topic or group is deleted, so a shard's 65,536 cap
+  only fills. Camus cannot delete share groups yet. Step 3 adds a cleanup
+  command with `DeleteShareGroupOffsets`, group deletion, and topic
+  deletion.
 - **Tests:**
   - `camus-share` `tests/logged.rs`:
     - a rebuilt share-partition keeps the logged states and counts, and
@@ -677,7 +702,13 @@ Step 2b, part 1: share state in the WAL for `wal` topics, 2026-12-27.
     - share state survives a flush and a reopen;
     - snapshots carry it both ways;
     - log position 7 is pinned.
+  - Broker unit test: a later commit never hides an earlier failure.
+  - `camus-share`:
+    - the one-pass merge matches a per-offset model over random updates;
+    - a change before a later range leaves that range where it was;
+    - the start never moves back.
   - `it share_fetch::`:
+    - a `wal` topic is refused while its shard does not log share updates;
     - acknowledgements survive a broker restart;
     - a new shard leader, after the old one is killed, rebuilds from the
       WAL and hands out only the released record, at count 2.
