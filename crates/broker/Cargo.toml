@@ -21,6 +21,7 @@ camus-storage = { path = "../storage" }
 camus-uploader = { path = "../uploader" }
 camus-wal = { path = "../wal" }
 camus-coordinator = { path = "../coordinator" }
+camus-share = { path = "../share" }
 camus-compactor = { path = "../compactor" }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"

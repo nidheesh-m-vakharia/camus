@@ -59,6 +59,7 @@ mod epochs;
 mod groups;
 mod scram;
 mod share;
+mod share_fetch;
 mod txn;
 
 pub use share::SHARE_GROUPS;
@@ -537,6 +538,8 @@ pub struct Kafka {
     coordinator: Arc<camus_coordinator::Coordinator>,
     /// The metadata term the coordinator's groups were loaded in.
     coordinator_term: Mutex<Option<u64>>,
+    /// Share sessions and share-partitions (ADR 0026).
+    share: share_fetch::ShareState,
     /// Topic ids seen in the WAL with no topic in metadata, and since when.
     unknown: std::sync::Mutex<BTreeMap<[u8; 16], Instant>>,
     buf: Mutex<Vec<Item>>,
@@ -709,6 +712,7 @@ impl Kafka {
                 groups::coordinator_config(settings),
             ),
             coordinator_term: Mutex::new(None),
+            share: share_fetch::ShareState::new(),
             buf: Mutex::new(Vec::new()),
             buffered: std::sync::atomic::AtomicUsize::new(0),
             drained: tokio::sync::Notify::new(),
@@ -2611,11 +2615,22 @@ impl Kafka {
         }
     }
 
-    async fn connection(&self, mut socket: Socket, host: String) -> anyhow::Result<()> {
+    /// Serve one connection. However it ends, the share session it opened
+    /// last ends with it, and its members' records are released (ADR 0026).
+    async fn connection(&self, socket: Socket, host: String) -> anyhow::Result<()> {
+        static CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let served = self.serve(socket, host, id).await;
+        self.share_disconnected(id).await;
+        served
+    }
+
+    async fn serve(&self, mut socket: Socket, host: String, connection: u64) -> anyhow::Result<()> {
         // A client certificate is the principal on an mTLS listener, as on
         // Kafka's SSL listener, unless SASL is also required.
         let certified = socket.certificate_principal();
         let mut session = Session {
+            connection,
             authed: !self.require_sasl,
             host,
             principal: if self.require_sasl { None } else { certified },
@@ -2708,7 +2723,12 @@ impl Kafka {
         if self.require_sasl && !session.authed && !allowed_before_auth {
             return Handled::Now(self.illegal_sasl(key, version, header.correlation_id));
         }
-        if !frame::is_implemented(key, version) {
+        // ShareFetch and ShareAcknowledge are served, unadvertised, only as
+        // a preview until their state is logged (ADR 0026, step 2b).
+        let share_preview = matches!(key, ApiKey::ShareFetch | ApiKey::ShareAcknowledge)
+            && (1..=2).contains(&version)
+            && share_fetch::preview();
+        if !share_preview && !frame::is_implemented(key, version) {
             return Handled::Now(unsupported(key, version, header.correlation_id));
         }
         let caller = Caller {
@@ -2813,6 +2833,11 @@ impl Kafka {
             ApiKey::ShareGroupDescribe => {
                 self.share_group_describe(&header, &mut buf, &caller).await
             }
+            ApiKey::ShareFetch => {
+                self.share_fetch(&header, &mut buf, &caller, session.connection)
+                    .await
+            }
+            ApiKey::ShareAcknowledge => self.share_acknowledge(&header, &mut buf, &caller).await,
             _ => unsupported(key, version, header.correlation_id),
         })
     }
@@ -5358,6 +5383,9 @@ pub(crate) struct Caller {
 
 /// What a connection knows about its client.
 struct Session {
+    /// This connection's id, unique in the process: share sessions are
+    /// tied to it.
+    connection: u64,
     authed: bool,
     host: String,
     /// Who the client is once authenticated: from SASL, or from its TLS

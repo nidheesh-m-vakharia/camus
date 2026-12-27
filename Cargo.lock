@@ -355,6 +355,7 @@ dependencies = [
  "camus-metadata",
  "camus-protocol",
  "camus-raft",
+ "camus-share",
  "camus-storage",
  "camus-uploader",
  "camus-wal",
