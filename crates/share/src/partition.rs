@@ -9,9 +9,11 @@
 //! request names an offset, and adjacent equal runs merge again. An offset
 //! in the window outside every run holds no record and counts as finished.
 //!
-//! Memory: a run is about 64 bytes, and a share-partition holds at most
-//! [`max_runs`] of them; an ack that would split past that is refused.
-//! How many share-partitions exist is capped by the broker.
+//! Memory: a run is about 64 bytes. Acquisition waits while a
+//! share-partition holds [`max_runs`] runs and adds at most six, and an
+//! ack that would add runs past the cap is refused, so a share-partition
+//! holds at most `max_runs + 6`. How many share-partitions exist is capped
+//! by the broker.
 //!
 //! Acquisition changes state at once; it is never logged (6.2). Acks,
 //! releases and lock timeouts return an [`Update`] instead, which leaves the
@@ -111,11 +113,13 @@ pub struct Change {
 }
 
 /// State changes to log as one entry: `changes`, and the start offset
-/// they leave, `start`. Nothing changes until [`SharePartition::apply`].
+/// they leave, `start`. Nothing changes until [`SharePartition::apply`],
+/// which refuses an update built before the share-partition last changed.
 #[derive(Debug, Clone)]
 pub struct Update {
     pub changes: Vec<Change>,
     pub start: i64,
+    base: u64,
     next: SharePartition,
 }
 
@@ -156,6 +160,8 @@ pub struct SharePartition {
     end: i64,
     /// Keyed by first offset; no two overlap.
     runs: BTreeMap<i64, Run>,
+    /// Bumped by every change, so a stale [`Update`] is refused.
+    generation: u64,
 }
 
 impl SharePartition {
@@ -166,6 +172,7 @@ impl SharePartition {
             start,
             end: start,
             runs: BTreeMap::new(),
+            generation: 0,
         }
     }
 
@@ -235,7 +242,8 @@ impl SharePartition {
             return Vec::new();
         };
         let slice_last = last.last;
-        if slice_last < self.start {
+        // At the run cap, acquisition waits for acks and lock expiry.
+        if slice_last < self.start || self.runs.len() >= max_runs(limits) {
             return Vec::new();
         }
         let room = limits.max_locks.saturating_sub(self.in_flight());
@@ -254,6 +262,7 @@ impl SharePartition {
         let owner: Arc<str> = Arc::from(member);
         let deadline = now + limits.lock;
         let mut out = Vec::new();
+        self.generation += 1;
 
         // Records that compaction removed before the slice's first batch
         // are archived, in memory only (4.2 step 3).
@@ -307,10 +316,11 @@ impl SharePartition {
         let cached = self.runs.range(self.start..).next().is_some();
         let next_batch = batches.iter().find(|batch| batch.last >= self.end);
         if let (true, true, Some(batch)) = (room > 0, left > 0, next_batch) {
-            // After cached records new ones start at the window's end, so a
-            // gap before the batch is acquired too (4.2 step 7). An empty
-            // window opens at the first record (3.4).
-            let first_new = if cached {
+            // A slice that overlaps the cached records continues from the
+            // window's end, so a gap before the next batch is acquired too
+            // (4.2 step 7). Otherwise new records start at the batch, and
+            // an empty window opens there (4.2 step 5, 3.4).
+            let first_new = if cached && first.base < self.end {
                 self.end
             } else {
                 self.end.max(batch.base)
@@ -429,19 +439,22 @@ impl SharePartition {
         }
         next.advance();
         next.coalesce();
-        if next.runs.len() > max_runs(limits) {
+        // Refused only for adding runs past the cap, so acks that shrink
+        // the state always go through.
+        if next.runs.len() > self.runs.len().max(max_runs(limits)) {
             return Err(codes::INVALID_RECORD_STATE);
         }
         Ok(Update {
             changes: merge(changed),
             start: next.start,
+            base: self.generation,
             next,
         })
     }
 
     /// Records whose lock ran out by `now`, returned to available or
     /// archived at the delivery limit, keeping their count (3.8). `None`
-    /// if nothing is due. As in Kafka, apply it even if its write fails.
+    /// if nothing is due.
     pub fn expire(&self, limits: &Limits, now: Instant) -> Option<Update> {
         self.return_where(limits, |run| run.deadline.is_some_and(|at| at <= now))
     }
@@ -451,9 +464,17 @@ impl SharePartition {
         self.return_where(limits, |run| run.owned_by(member))
     }
 
-    /// Take a logged [`Update`] into effect.
-    pub fn apply(&mut self, update: Update) {
+    /// Take an [`Update`] into effect, once its entry is queued. Returns
+    /// false, changing nothing, if the share-partition changed after the
+    /// update was built; build it again under the same lock.
+    pub fn apply(&mut self, update: Update) -> bool {
+        if update.base != self.generation {
+            return false;
+        }
+        let generation = self.generation + 1;
         *self = update.next;
+        self.generation = generation;
+        true
     }
 
     /// Move the start to `log_start` after the log was trimmed past it
@@ -464,6 +485,7 @@ impl SharePartition {
         if log_start <= self.start {
             return;
         }
+        self.generation += 1;
         self.split(log_start);
         for (_, run) in self.runs.range_mut(..log_start) {
             if run.state == RecordState::Available {
@@ -509,6 +531,7 @@ impl SharePartition {
         Some(Update {
             changes: merge(changed),
             start: next.start,
+            base: self.generation,
             next,
         })
     }
@@ -604,7 +627,8 @@ fn check_batch(ack: &AckBatch, max_type: i8) -> Result<(), i16> {
 /// version 2 and 3 on version 1; RENEW needs `is_renew_ack`. Any failure
 /// refuses the whole partition with `INVALID_REQUEST`.
 pub fn validate_acks(acks: &[AckBatch], max_type: i8, is_renew_ack: bool) -> Result<(), i16> {
-    let mut previous_last: Option<i64> = None;
+    // KafkaApis starts from -1, so a first offset below -1 is refused.
+    let mut previous_last: Option<i64> = Some(-1);
     for ack in acks {
         check_batch(ack, max_type)?;
         if previous_last.is_some_and(|last| ack.first < last)

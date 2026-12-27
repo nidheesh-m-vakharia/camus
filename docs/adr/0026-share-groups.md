@@ -406,10 +406,16 @@ Step 2, `camus-share`, 2026-12-26.
     offsets is one run.
   - An offset in the window outside every run holds no record and counts
     as finished.
-  - A share-partition holds at most `max_runs` runs: four per in-flight
-    record lock, and at least 1,024, at about 64 bytes each. An ack that
-    would split past that is refused with `INVALID_RECORD_STATE`; Kafka
-    has no such cap.
+  - A share-partition holds at most `max_runs` runs, plus the six one
+    acquisition can add: four per in-flight record lock, and at least
+    1,024, at about 64 bytes each.
+    - At the cap, acquisition waits for acks and lock expiry.
+    - An ack that would add runs past the cap is refused with
+      `INVALID_RECORD_STATE`, while acks that shrink the state always go
+      through.
+    - Kafka has no such cap.
+  - `apply` refuses an update built before the share-partition last
+    changed, so a stale update cannot overwrite a later acquisition.
 - **Logging (ADR 0005).** Acks, releases and lock timeouts return an
   `Update`, which leaves the share-partition unchanged until it is
   applied. The broker never holds a share-partition across a WAL commit:
@@ -448,9 +454,11 @@ Step 2, `camus-share`, 2026-12-26.
   - Available records in the window are redelivered first, and a run
     splits at the budget where Kafka would take a whole cached batch. New
     records take the rest.
-  - New records start at the window's end, so a compacted gap before the
-    next batch is acquired too, and the client acks it as a gap. They
-    extend to the end of the log batch that holds the last allowed offset.
+  - A slice that overlaps the cached records continues from the window's
+    end, so a compacted gap before the next batch is acquired too, and the
+    client acks it as a gap. A slice past the window starts at its first
+    batch, as in Kafka. New records extend to the end of the log batch
+    that holds the last allowed offset.
     `record_limit` keeps that extension available, with delivery count 0.
   - Available records that compaction removed before the slice are
     archived in memory.
@@ -494,7 +502,7 @@ Step 2, `camus-share`, 2026-12-26.
   filtering, and rebuilding state from the log arrive with steps 2b and
   2c.
 - **Tests.**
-  - `tests/partition.rs`, 20 tests:
+  - `tests/partition.rs`, 22 tests:
     - batches, `record_limit`, and gaps;
     - ack states, all-or-nothing, and the start;
     - the delivery limit;
@@ -503,8 +511,10 @@ Step 2, `camus-share`, 2026-12-26.
     - a trimmed log and compaction;
     - nothing changes until an update is applied;
     - a sparse batch in one run;
-    - a gap before the next batch;
-    - malformed and overflowing acks;
+    - a gap at the window's end, with and without overlapping data;
+    - a stale update refused;
+    - the run cap pausing acquisition but not acks;
+    - malformed and overflowing acks, and Kafka's -1 starting offset;
     - an ack past an empty window;
     - acks below a trimmed start.
   - `tests/sessions.rs`, 5 tests, and a unit test for the epoch wrap:

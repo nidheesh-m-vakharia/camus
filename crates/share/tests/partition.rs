@@ -81,7 +81,7 @@ fn acked(
 ) -> Result<Vec<Change>, i16> {
     let update = partition.acknowledge(member, acks, limits, now)?;
     let changes = update.changes.clone();
-    partition.apply(update);
+    assert!(partition.apply(update));
     Ok(changes)
 }
 
@@ -90,7 +90,7 @@ fn expired(partition: &mut SharePartition, limits: &Limits, now: Instant) -> Vec
         return Vec::new();
     };
     let changes = update.changes.clone();
-    partition.apply(update);
+    assert!(partition.apply(update));
     changes
 }
 
@@ -99,7 +99,7 @@ fn released(partition: &mut SharePartition, member: &str, limits: &Limits) -> Ve
         return Vec::new();
     };
     let changes = update.changes.clone();
-    partition.apply(update);
+    assert!(partition.apply(update));
     changes
 }
 
@@ -388,6 +388,11 @@ fn a_trimmed_log_moves_the_start_and_archives_what_was_available() -> TestResult
 
 #[test]
 fn ack_batches_are_checked_as_kafka_apis_does() {
+    assert_eq!(
+        validate_acks(&[ack(-5, -3, &[ACCEPT])], 4, false),
+        Err(INVALID_REQUEST),
+        "KafkaApis starts from -1"
+    );
     let ok = validate_acks(&[ack(0, 2, &[ACCEPT]), ack(2, 3, &[1, 2])], 4, false);
     assert_eq!(ok, Ok(()), "a batch may start on the previous last offset");
     for bad in [
@@ -447,7 +452,7 @@ fn nothing_changes_until_an_update_is_applied() -> TestResult {
         update.start, 8,
         "the start the update leaves is logged with it"
     );
-    partition.apply(update);
+    assert!(partition.apply(update));
     assert_eq!(partition.start(), 8);
     Ok(())
 }
@@ -489,15 +494,79 @@ fn a_sparse_compacted_batch_costs_one_run() -> TestResult {
 }
 
 #[test]
-fn a_gap_before_the_next_batch_is_acquired_from_the_window_end() {
+fn a_gap_at_the_window_end_is_acquired_only_with_overlapping_data() {
     let now = Instant::now();
     let mut partition = SharePartition::new(0);
     take(&mut partition, "a", &[(0, 4)], 5, &limits(), now);
-    // 5..=9 were compacted away; the range still starts at 5.
-    let got = take(&mut partition, "a", &[(10, 14)], 3, &limits(), now);
+    // 5..=9 were compacted away. A slice past the window starts at its
+    // batch, as Kafka's does.
+    let got = partition.acquire(
+        "a",
+        &batches(&[(10, 14)]),
+        5,
+        AcquireMode::RecordLimit,
+        500,
+        &limits(),
+        now,
+    );
+    assert_eq!(got, vec![range(10, 14, 1)]);
+    // A slice that overlaps the window continues from its end, gap
+    // included.
+    let mut partition = SharePartition::new(0);
+    take(&mut partition, "a", &[(0, 4)], 5, &limits(), now);
+    let got = take(&mut partition, "b", &[(3, 4), (10, 14)], 10, &limits(), now);
     assert_eq!(got, vec![range(5, 14, 1)]);
 }
 
+#[test]
+fn a_stale_update_is_refused() -> TestResult {
+    let now = Instant::now();
+    let mut partition = SharePartition::new(0);
+    take(&mut partition, "a", &[(0, 4)], 5, &limits(), now);
+    let update = partition.acknowledge("a", &[ack(0, 4, &[ACCEPT])], &limits(), now)?;
+    take(&mut partition, "b", &[(5, 9)], 5, &limits(), now);
+    assert!(!partition.apply(update), "b's acquisition would be lost");
+    assert_eq!(partition.end(), 10);
+    assert_eq!(partition.start(), 0);
+    Ok(())
+}
+
+#[test]
+fn the_run_cap_pauses_acquisition_but_never_blocks_acks() -> TestResult {
+    let now = Instant::now();
+    let limits = Limits {
+        max_locks: 100,
+        ..limits()
+    };
+    let cap = camus_share::max_runs(&limits);
+    let mut partition = SharePartition::new(0);
+    // Record-limit acquisitions one at a time, each with its own lock
+    // deadline, make one run each.
+    let mut taken = 0;
+    for i in 0..(cap as u64 + 50) {
+        let got = partition.acquire(
+            "m",
+            &batches(&[(0, 4999)]),
+            1,
+            AcquireMode::RecordLimit,
+            500,
+            &limits,
+            now + Duration::from_millis(i),
+        );
+        taken += got.len();
+    }
+    assert!(taken < cap + 50, "acquisition paused at the cap");
+    // Acks that merge runs go through.
+    acked(&mut partition, "m", &[ack(0, 49, &[ACCEPT])], &limits, now)?;
+    acked(
+        &mut partition,
+        "m",
+        &[ack(500, 500, &[ACCEPT])],
+        &limits,
+        now,
+    )?;
+    Ok(())
+}
 #[test]
 fn malformed_acks_are_refused_without_panicking() {
     let now = Instant::now();
@@ -510,7 +579,7 @@ fn malformed_acks_are_refused_without_panicking() {
         Some(INVALID_REQUEST)
     );
     assert_eq!(
-        validate_acks(&[ack(-1, i64::MAX, &[ACCEPT])], 4, false).err(),
+        validate_acks(&[ack(0, i64::MAX, &[ACCEPT])], 4, false).err(),
         None,
         "one type over any span is well formed"
     );
