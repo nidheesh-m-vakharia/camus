@@ -21,10 +21,15 @@ use crate::{NodeId, TypeConfig};
 pub type RpcError<E = openraft::error::Infallible> =
     RPCError<NodeId, BasicNode, RaftError<NodeId, E>>;
 
+/// Tests: until the instant, appends to a node take the duration.
+type Slow = (std::time::Instant, std::time::Duration);
+
 /// Routes in-process Raft RPC by `(group, node)`.
 #[derive(Clone, Default)]
 pub struct SharedRouter {
     inner: Arc<Mutex<HashMap<(String, NodeId), openraft::Raft<TypeConfig>>>>,
+    /// One entry per routed node at most.
+    slow: Arc<Mutex<HashMap<(String, NodeId), Slow>>>,
 }
 
 impl SharedRouter {
@@ -34,6 +39,33 @@ impl SharedRouter {
             .lock()
             .expect("router lock")
             .insert((group.to_string(), node_id), raft);
+    }
+
+    /// Take a node off the router, as if it had stopped.
+    pub fn remove(&self, group: &str, node_id: NodeId) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.remove(&(group.to_string(), node_id));
+        }
+    }
+
+    /// Tests: every append to `node_id` takes `by` until `until`, like a
+    /// follower on a loaded machine.
+    pub fn slow(
+        &self,
+        group: &str,
+        node_id: NodeId,
+        until: std::time::Instant,
+        by: std::time::Duration,
+    ) {
+        if let Ok(mut slow) = self.slow.lock() {
+            slow.insert((group.to_string(), node_id), (until, by));
+        }
+    }
+
+    fn delay(&self, group: &str, node_id: NodeId) -> Option<std::time::Duration> {
+        let slow = self.slow.lock().ok()?;
+        let (until, by) = slow.get(&(group.to_string(), node_id))?;
+        (std::time::Instant::now() < *until).then_some(*by)
     }
 }
 
@@ -67,6 +99,9 @@ impl RaftNetwork<TypeConfig> for InProcConn {
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RpcError> {
+        if let Some(delay) = self.router.delay(&self.group, self.target) {
+            tokio::time::sleep(delay).await;
+        }
         let raft = {
             let guard = self.router.inner.lock().expect("router lock");
             guard

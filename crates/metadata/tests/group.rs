@@ -224,3 +224,109 @@ async fn an_empty_group_loses_its_offsets_a_retention_after_it_emptied() {
     assert!(node.read_local(&group_key("readers")).unwrap().is_none());
     node.shutdown().await.unwrap();
 }
+
+/// A follower slower than one heartbeat for a moment, with the third voter
+/// down, must not fail a linearizable read on a leader that still leads.
+/// openraft's leadership check waits one heartbeat interval for each reply,
+/// so the read retries while the only problem is a missing quorum.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_briefly_slow_follower_does_not_fail_a_linearizable_read(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let router = Arc::new(SharedRouter::default());
+    let mut nodes = Vec::new();
+    for id in [1, 2, 3] {
+        let dir = root.path().join(format!("n{id}"));
+        let node = MetadataNode::open_in_process(id, &dir, "meta", router.clone()).await?;
+        node.register_in_process("meta", id, &router);
+        nodes.push((id, node));
+    }
+    nodes[0].1.initialize(voters(&[1, 2, 3])).await?;
+    let led = wait_until(|| async {
+        for (_, node) in &nodes {
+            if node.linearizable().await.is_ok() {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert!(led, "no leader");
+    let leader_id = nodes[0]
+        .1
+        .raft
+        .metrics()
+        .borrow()
+        .current_leader
+        .ok_or("no leader")?;
+    let leader = &nodes
+        .iter()
+        .find(|(id, _)| *id == leader_id)
+        .ok_or("leader not found")?
+        .1;
+    let mut followers = nodes
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| *id != leader_id);
+    let down = followers.next().ok_or("no follower")?;
+    let slow = followers.next().ok_or("no second follower")?;
+    router.remove("meta", down);
+    // Slower than the 200 ms heartbeat for 600 ms, well inside an election.
+    router.slow(
+        "meta",
+        slow,
+        std::time::Instant::now() + Duration::from_millis(600),
+        Duration::from_millis(300),
+    );
+    leader.linearizable().await?;
+    Ok(())
+}
+
+/// With no quorum at all, the read still fails, once an election timeout
+/// has passed, so a leader cut off from its voters stops serving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_without_a_quorum_fails_a_linearizable_read_in_bounded_time(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let router = Arc::new(SharedRouter::default());
+    let mut nodes = Vec::new();
+    for id in [1, 2, 3] {
+        let dir = root.path().join(format!("n{id}"));
+        let node = MetadataNode::open_in_process(id, &dir, "meta", router.clone()).await?;
+        node.register_in_process("meta", id, &router);
+        nodes.push((id, node));
+    }
+    nodes[0].1.initialize(voters(&[1, 2, 3])).await?;
+    let led = wait_until(|| async {
+        for (_, node) in &nodes {
+            if node.linearizable().await.is_ok() {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert!(led, "no leader");
+    let leader_id = nodes[0]
+        .1
+        .raft
+        .metrics()
+        .borrow()
+        .current_leader
+        .ok_or("no leader")?;
+    for (id, _) in &nodes {
+        if *id != leader_id {
+            router.remove("meta", *id);
+        }
+    }
+    let leader = &nodes
+        .iter()
+        .find(|(id, _)| *id == leader_id)
+        .ok_or("leader not found")?
+        .1;
+    let started = std::time::Instant::now();
+    assert!(leader.linearizable().await.is_err(), "no quorum, no read");
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(4), "bounded: {waited:?}");
+    Ok(())
+}

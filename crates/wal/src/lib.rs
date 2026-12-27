@@ -1114,7 +1114,9 @@ impl Shard {
         if !self.stamping.load(Ordering::Acquire) {
             return None;
         }
-        self.raft.ensure_linearizable().await.ok()?;
+        camus_raft::read::ensure_linearizable(&self.raft, camus_raft::read::read_patience())
+            .await
+            .ok()?;
         let frontier = {
             let proposed = self
                 .proposed
@@ -1128,7 +1130,9 @@ impl Shard {
             };
             self.machine.stamp_frontier(bound)?
         };
-        self.raft.ensure_linearizable().await.ok()?;
+        camus_raft::read::ensure_linearizable(&self.raft, camus_raft::read::read_patience())
+            .await
+            .ok()?;
         Some(frontier)
     }
 
