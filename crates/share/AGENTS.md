@@ -7,9 +7,12 @@ partition leader. ADR 0026; Kafka 4.4.0's rules, with citations, are in
 - Pure: no I/O and no clock. Callers pass `Instant`s in, so tests drive
   time.
 - Acks, releases and lock timeouts return an `Update` and change nothing.
-  Hold the share-partition, log the update's `changes` with its `start` in
-  one entry, then `apply` it. Drop it if the write fails, except an
-  expiry, which Kafka keeps. Acquisitions and renews are never logged.
+  The broker queues the update's `changes` and `start` as one WAL entry,
+  applies it at once, and never holds a share-partition across a commit.
+  Replies wait for their entry, and fetch responses wait for the latest
+  entry. A failed write drops the share-partition, which is then rebuilt
+  from the log (ADR 0026, "Logging"). Acquisitions and renews are never
+  logged.
 - State is runs of offsets, never one entry per offset. Runs split only
   where a request names an offset. A share-partition holds at most
   `max_runs` runs of about 64 bytes; an ack past that is refused. Sessions

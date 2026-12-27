@@ -15,10 +15,11 @@
 //!
 //! Acquisition changes state at once; it is never logged (6.2). Acks,
 //! releases and lock timeouts return an [`Update`] instead, which leaves the
-//! share-partition as it was. The caller logs the update's changes with its
-//! start offset in one entry, then [`SharePartition::apply`]s it, holding
-//! the share-partition throughout, so nothing is visible before it is
-//! durable.
+//! share-partition as it was until [`SharePartition::apply`]. The broker
+//! queues the update's changes and start offset as one WAL entry, then
+//! applies it without waiting for the commit. Replies, and fetch responses
+//! that could hand out freed records, wait for the commit (ADR 0026,
+//! "Logging").
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -109,9 +110,8 @@ pub struct Change {
     pub delivery_count: u16,
 }
 
-/// Changes to log before they take effect: `changes`, with the start
-/// offset they leave, `start`, in one entry. Then
-/// [`SharePartition::apply`].
+/// State changes to log as one entry: `changes`, and the start offset
+/// they leave, `start`. Nothing changes until [`SharePartition::apply`].
 #[derive(Debug, Clone)]
 pub struct Update {
     pub changes: Vec<Change>,

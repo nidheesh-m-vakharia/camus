@@ -410,19 +410,37 @@ Step 2, `camus-share`, 2026-12-26.
     record lock, and at least 1,024, at about 64 bytes each. An ack that
     would split past that is refused with `INVALID_RECORD_STATE`; Kafka
     has no such cap.
-- **Logging (ADR 0005).**
-  - Acks, releases and lock timeouts return an `Update` and leave the
-    share-partition unchanged. The broker holds the share-partition, logs
-    the update's changes with the start offset they leave in one WAL entry
-    (step 2b), then applies it.
-  - If the write fails, the update is dropped, and the records stay as
-    they were, like Kafka's rollback. An expiry is applied anyway, as
-    Kafka keeps it in memory.
-  - Kafka marks changing records "in transition" so that other requests
-    proceed meanwhile. Camus serialises requests on that share-partition
-    for the length of one WAL commit instead.
-  - The start offset that a trimmed log or compaction moves is carried by
-    the next update, as in Kafka.
+- **Logging (ADR 0005).** Acks, releases and lock timeouts return an
+  `Update`, which leaves the share-partition unchanged until it is
+  applied. The broker never holds a share-partition across a WAL commit:
+  1. Under the share-partition's lock, the broker builds the update,
+     queues its changes and resulting start offset as one entry with
+     `Shard::submit`, and applies it. `submit` keeps queue order, and the
+     Raft log keeps that order, so replay rebuilds the same state.
+  2. It releases the lock. The next request works on the new state at
+     once, and its entry joins the same group commit.
+  3. A reply waits for its own entry to commit.
+  4. A `ShareFetch` response also waits for the share-partition's latest
+     queued entry, so no record goes out before the release or timeout
+     that freed it is durable.
+  5. If a write fails, the broker drops the share-partition, rebuilds it
+     from the log, and answers the waiting requests with an error,
+     exactly as after a leader change.
+
+  Commits are prefix-ordered, so a later entry never commits without an
+  earlier one, and no rollback is needed.
+- **Compared with Kafka.**
+  - Kafka marks changing records "in transition". A concurrent fetch skips
+    them, and the change waits for a `WriteShareGroupState` call to the
+    share coordinator. That call adds a network hop and a replicated write
+    to `__share_group_state`.
+  - Camus hands those records out once the change commits, and pays one
+    majority fsync on the local WAL shard. That fsync is shared with every
+    produce and share update in the same group commit.
+  - Delivery counts stay exact through write failures, as in Kafka, and
+    an acknowledgement reply still means a majority fsync.
+  - A trimmed log or compaction can move the start offset in memory only;
+    the next update carries the new start, as in Kafka.
 - **Acquisition.**
   - One allowance covers a request: `max_records`, capped by the room
     under `share.partition.max.record.locks`. When there is no room, the
@@ -483,7 +501,7 @@ Step 2, `camus-share`, 2026-12-26.
     - expiry, release, and renew;
     - the in-flight cap, including redelivery;
     - a trimmed log and compaction;
-    - nothing visible before apply;
+    - nothing changes until an update is applied;
     - a sparse batch in one run;
     - a gap before the next batch;
     - malformed and overflowing acks;
