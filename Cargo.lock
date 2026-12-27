@@ -474,6 +474,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "camus-share"
+version = "0.1.0"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
 name = "camus-storage"
 version = "0.1.0"
 dependencies = [

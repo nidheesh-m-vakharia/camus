@@ -393,3 +393,105 @@ Step 2, group configs, 2026-12-26.
       answers `INVALID_REQUEST` and stores nothing.
   - Log position 43 is pinned.
 
+Step 2, `camus-share`, 2026-12-26.
+
+- `crates/share` holds the share-partition state machine and the share
+  session cache. It's pure: callers pass time in. The handlers don't use it
+  yet.
+- **State.** Runs of offsets over the window `start..end`, like Kafka's
+  cached batches. Each run carries one record state, delivery count,
+  owner, and lock deadline.
+  - A run splits only where a request names an offset, and adjacent equal
+    runs merge again. So a sparse compacted batch spanning millions of
+    offsets is one run.
+  - An offset in the window outside every run holds no record and counts
+    as finished.
+  - A share-partition holds at most `max_runs` runs: four per in-flight
+    record lock, and at least 1,024, at about 64 bytes each. An ack that
+    would split past that is refused with `INVALID_RECORD_STATE`; Kafka
+    has no such cap.
+- **Logging (ADR 0005).**
+  - Acks, releases and lock timeouts return an `Update` and leave the
+    share-partition unchanged. The broker holds the share-partition, logs
+    the update's changes with the start offset they leave in one WAL entry
+    (step 2b), then applies it.
+  - If the write fails, the update is dropped, and the records stay as
+    they were, like Kafka's rollback. An expiry is applied anyway, as
+    Kafka keeps it in memory.
+  - Kafka marks changing records "in transition" so that other requests
+    proceed meanwhile. Camus serialises requests on that share-partition
+    for the length of one WAL commit instead.
+  - The start offset that a trimmed log or compaction moves is carried by
+    the next update, as in Kafka.
+- **Acquisition.**
+  - One allowance covers a request: `max_records`, capped by the room
+    under `share.partition.max.record.locks`. When there is no room, the
+    whole budget may go to redelivery inside the window (Kafka 3.7).
+  - Available records in the window are redelivered first, and a run
+    splits at the budget where Kafka would take a whole cached batch. New
+    records take the rest.
+  - New records start at the window's end, so a compacted gap before the
+    next batch is acquired too, and the client acks it as a gap. They
+    extend to the end of the log batch that holds the last allowed offset.
+    `record_limit` keeps that extension available, with delivery count 0.
+  - Available records that compaction removed before the slice are
+    archived in memory.
+- **Acks.**
+  - Each partition's acks are all-or-nothing.
+  - Offsets below the start are skipped, and so are offsets outside every
+    run.
+  - A record not acquired by the member is `INVALID_RECORD_STATE`.
+  - Past the cached runs is `INVALID_REQUEST`; with nothing cached it is
+    `INVALID_RECORD_STATE`.
+  - RELEASE at the delivery limit archives.
+  - RENEW restarts the lock, or is `INVALID_RECORD_STATE` when
+    `share.renew.acknowledge.enable` is off.
+  - `validate_acks` holds KafkaApis' request-level checks. Offsets are
+    client input, so spans are checked without overflow.
+- **Lock timeouts and closed sessions.** These return records to
+  available, keeping their delivery count, or archive them at the limit
+  or below the start.
+- **A trimmed log.** It moves the start and archives what was available
+  below it. Acquired records below it stay until their lock ends, but
+  don't hold the start back. Kafka's start waits for them, which makes no
+  difference to what is delivered.
+- **Sessions.**
+  - Epoch 0 opens or replaces a session, and refuses acks.
+  - -1 closes it.
+  - Other epochs must match, and ShareAcknowledge shares the counter.
+    After `i32::MAX`, the epoch wraps to 1.
+  - Incremental responses carry partitions with records, with an error,
+    or new to the session; a cleared error is sent once more.
+  - Partitions that returned records move to the back of the fetch order.
+  - A response overtaken by another request is `INVALID_SHARE_SESSION_EPOCH`.
+  - Closing a session, by epoch -1 or by its connection closing, reports
+    when it was its group's last session on the broker, so the broker can
+    drop that group's share-partitions.
+  - A closed connection ends only the session it still owns.
+  - Sessions are capped by count and never evicted. A session over its
+    partition cap is refused with `INVALID_REQUEST`, and the old session
+    is kept. Kafka has no such cap, so it goes in `docs/compatibility.md`
+    once the handlers serve ShareFetch.
+- **Later steps.** Throttling near the delivery limit, `read_committed`
+  filtering, and rebuilding state from the log arrive with steps 2b and
+  2c.
+- **Tests.**
+  - `tests/partition.rs`, 20 tests:
+    - batches, `record_limit`, and gaps;
+    - ack states, all-or-nothing, and the start;
+    - the delivery limit;
+    - expiry, release, and renew;
+    - the in-flight cap, including redelivery;
+    - a trimmed log and compaction;
+    - nothing visible before apply;
+    - a sparse batch in one run;
+    - a gap before the next batch;
+    - malformed and overflowing acks;
+    - an ack past an empty window;
+    - acks below a trimmed start.
+  - `tests/sessions.rs`, 5 tests, and a unit test for the epoch wrap:
+    - epochs;
+    - incremental responses;
+    - an overtaken response;
+    - caps, which keep the session;
+    - connection close and group-empty.
