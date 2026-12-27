@@ -523,3 +523,78 @@ Step 2, `camus-share`, 2026-12-26.
     - an overtaken response;
     - caps, which keep the session;
     - connection close and group-empty.
+
+Step 2, `ShareFetch` and `ShareAcknowledge` handlers, 2026-12-27.
+
+- `crates/broker/src/kafka/share_fetch.rs` serves both APIs, v1 and v2,
+  over `camus-share`.
+  - They are a preview, served only with `CAMUS_SHARE_FETCH_PREVIEW=1`
+    and never listed in `ApiVersions`.
+  - State is in memory until step 2b logs it.
+- **Ownership.** A share-partition lives on the broker that leads its
+  partition, as `Metadata` reports: the WAL shard leader for a `wal`
+  topic, the metadata leader for an `r2` one.
+  - It is created by the first fetch, at the offset
+    `share.auto.offset.reset` gives through `ListOffsets`. Latest is the
+    high watermark, even for `read_committed`, as in Kafka.
+  - A broker that no longer leads the partition answers
+    `NOT_LEADER_OR_FOLLOWER`, with the leader and its endpoint, and drops
+    the state.
+- **Sessions.**
+  - Each connection gets a process-unique id.
+  - When a connection ends, however it ends, the session it opened last
+    ends with it, and that member's records are released.
+  - Epoch -1, on either API, ends the session after its acks.
+  - When a group's last session on the broker ends, its share-partitions
+    are dropped.
+- **Fetch.**
+  - Acks are applied first, and their results bypass the session filter.
+  - Partitions are fetched in session order, rotated by epoch. Every
+    partition gets an even share of `max_bytes`, and `max_records` is
+    spent in turn.
+  - Each read goes through the normal fetch path at the share-partition's
+    next fetch offset. The records are trimmed to the log batches spanning
+    the acquired offsets.
+  - `OFFSET_OUT_OF_RANGE` moves the start to the log start and answers
+    with no records, as in Kafka.
+  - A partition at its in-flight cap is left out.
+  - A waiting fetch wakes on commits to its partitions, and re-checks
+    every 100 ms otherwise.
+  - Difference from Kafka: Kafka waits until `min_bytes` of log data is
+    there and then acquires, while Camus answers as soon as it has
+    acquired anything. With clients' default `min_bytes` of 1, the two are
+    the same.
+- **Lock timeouts.** They are applied each time a share-partition is
+  touched (fetch, ack, or a waiting fetch's re-check), so a record past its
+  lock is never handed out or acknowledged. Nothing a client sees differs
+  from Kafka's timers.
+- **Memory.**
+  - At most 2,000 sessions (Kafka's `group.share.max.share.sessions`), of
+    at most 10,000 partitions each.
+  - At most 1,000 share-partitions per broker; a new one past that
+    answers `LEADER_NOT_AVAILABLE`, which clients retry.
+  - Each share-partition holds at most `max_runs` + 6 runs.
+- **Errors** follow section 5:
+  - `INVALID_REQUEST` for a missing group or member, or for non-zero
+    fields in a renew-only fetch;
+  - `GROUP_AUTHORIZATION_FAILED` without READ on the group;
+  - `TOPIC_AUTHORIZATION_FAILED` without READ on the topic;
+  - `UNKNOWN_TOPIC_ID`;
+  - `UNKNOWN_TOPIC_OR_PARTITION`, also for acks on a share-partition this
+    broker doesn't hold;
+  - session errors at the top level;
+  - `SHARE_SESSION_LIMIT_REACHED` after `max_wait_ms`.
+- **Not yet.** `read_committed` passes the isolation level to the read,
+  but aborted records are not archived yet (step 2c).
+- **Tests, `it share_fetch::`:**
+  - acquire, accept, release, reject;
+  - redelivery with the delivery count raised;
+  - another member's ack is refused;
+  - a closed connection releases its member's records;
+  - an ack riding on a fetch;
+  - epoch -1 closes the session;
+  - epoch checks, and acks refused at epoch 0;
+  - a record whose 15 s lock runs out goes to another member with count
+    2, and the old holder's ack is refused;
+  - unadvertised with the preview, `UNSUPPORTED_VERSION` without it.
+

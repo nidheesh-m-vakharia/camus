@@ -144,9 +144,13 @@ partitions, with Kafka's defaults for the session timeout (45 s),
 heartbeat interval (5 s), and group size (200). Camus's spread is not
 always Kafka's exact placement; clients do not depend on it. A share
 consumer finds its coordinator with key type 0; key type 2 still answers
-`INVALID_REQUEST`, as Camus has no share coordinator. `ShareFetch`,
-`ShareAcknowledge`, and the share offset APIs are not served yet, so a
-share consumer joins and is described, but reads nothing.
+`INVALID_REQUEST`, as Camus has no share coordinator. `ShareFetch`
+and `ShareAcknowledge` are built but not advertised: they are served only
+with `CAMUS_SHARE_FETCH_PREVIEW=1`, and share state stays in memory until
+ADR 0026 step 2b logs it, so a restart or leader change forgets
+acquisitions and acknowledgements. The share offset APIs are not served
+yet. Without the preview, a share consumer joins and is described, but
+reads nothing.
 Group configs (`DescribeConfigs`, `IncrementalAlterConfigs`, and
 `AlterConfigs` on a group resource) cover the share configs Camus honors:
 `share.auto.offset.reset`, `share.delivery.count.limit`,
