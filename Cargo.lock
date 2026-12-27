@@ -478,6 +478,8 @@ dependencies = [
 name = "camus-share"
 version = "0.1.0"
 dependencies = [
+ "postcard",
+ "serde",
  "uuid",
 ]
 
@@ -511,6 +513,7 @@ dependencies = [
  "bytes",
  "camus-protocol",
  "camus-raft",
+ "camus-share",
  "openraft",
  "redb",
  "reqwest",

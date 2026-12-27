@@ -176,6 +176,57 @@ impl SharePartition {
         }
     }
 
+    /// Rebuild from the log (ADR 0026, step 2b): `ranges` are the logged
+    /// ranges past `start`. Offsets between `start` and the last logged one
+    /// that no range covers were acquired, or never delivered, when the log
+    /// was written: they are available again, never delivered. The window
+    /// ends after the last logged offset.
+    pub fn restore(start: i64, ranges: &[crate::LoggedRange]) -> Self {
+        let mut runs = BTreeMap::new();
+        let mut next = start;
+        for range in ranges {
+            if range.last < start || range.first > range.last {
+                continue;
+            }
+            let first = range.first.max(next);
+            if first > range.last {
+                continue;
+            }
+            if first > next {
+                runs.insert(
+                    next,
+                    Run {
+                        last: first - 1,
+                        state: RecordState::Available,
+                        count: 0,
+                        owner: None,
+                        deadline: None,
+                    },
+                );
+            }
+            runs.insert(
+                first,
+                Run {
+                    last: range.last,
+                    state: crate::logged::state_of(range.state),
+                    count: range.count,
+                    owner: None,
+                    deadline: None,
+                },
+            );
+            next = range.last + 1;
+        }
+        let mut restored = Self {
+            start,
+            end: next,
+            runs,
+            generation: 0,
+        };
+        restored.advance();
+        restored.coalesce();
+        restored
+    }
+
     pub fn start(&self) -> i64 {
         self.start
     }

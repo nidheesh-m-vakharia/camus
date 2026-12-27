@@ -8,6 +8,9 @@ ADRs 0005, 0006, and 0014.
   metadata has published its extent.
 - `CAMUS_WAL_DISK_LIMIT` bounds unsealed bytes. When it is reached, produce
   waits. Data is never dropped.
+- Share-partitions' logged state (ADR 0026) lives in the `shares` table
+  and snapshots. `ShareUpdate` is written only while every member reads
+  it, and a share ack is answered only after its entry commits.
 - Shards pass leadership as a whole. A partition never moves to another
   shard.
 - Broker tests: `shards`, `backpressure`, `epochs`, `cluster`.

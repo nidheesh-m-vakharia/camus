@@ -11,9 +11,11 @@
 //! the budget where Kafka would take a whole cached batch. Throttling near the delivery limit, read_committed filtering,
 //! and reloading logged state come with later steps of ADR 0026.
 
+mod logged;
 mod partition;
 mod session;
 
+pub use logged::{Logged, LoggedRange};
 pub use partition::{
     max_runs, validate_acks, AckBatch, AcquireMode, Acquired, Change, Limits, LogBatch,
     RecordState, SharePartition, Update,

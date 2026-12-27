@@ -48,6 +48,15 @@ const TXN_SPANS: TableDefinition<&str, &[u8]> = TableDefinition::new("txn_spans"
 /// Most open transaction spans one shard keeps. A new producer past this
 /// cap is refused instead of growing the map (ADR 0019).
 const SPAN_CAP: usize = 65_536;
+/// Share-partitions' logged state (ADR 0026, step 2b), by
+/// `{topic id hex}/{partition}/{group}`, postcard.
+const SHARES: TableDefinition<&str, &[u8]> = TableDefinition::new("shares");
+/// Most share-partitions one shard logs. An update for a new one past this
+/// is refused instead of growing the map.
+const SHARE_CAP: usize = 65_536;
+/// The response code for a refused share update: Kafka's
+/// UNKNOWN_SERVER_ERROR.
+const SHARE_REFUSED: i16 = -1;
 /// Unsealed batch headers by storage key, postcard.
 const HEADS: TableDefinition<u64, &[u8]> = TableDefinition::new("heads");
 /// Each stamped head's stamp, under the head's key (ADR 0018, phase 3). A
@@ -250,6 +259,8 @@ struct Dirty {
     next: BTreeSet<String>,
     producers: BTreeSet<String>,
     spans: BTreeSet<String>,
+    /// Share-partitions whose logged state changed.
+    shares: BTreeSet<String>,
     /// Partitions whose stamp floor moved.
     floors: BTreeSet<String>,
     /// `last_applied` or the membership moved.
@@ -264,6 +275,7 @@ impl Dirty {
             && self.next.is_empty()
             && self.producers.is_empty()
             && self.spans.is_empty()
+            && self.shares.is_empty()
             && self.floors.is_empty()
     }
 
@@ -293,6 +305,7 @@ impl Dirty {
         self.next.extend(older.next);
         self.producers.extend(older.producers);
         self.spans.extend(older.spans);
+        self.shares.extend(older.shares);
         self.floors.extend(older.floors);
         self.meta |= older.meta;
     }
@@ -334,15 +347,19 @@ struct State {
     /// partition of this shard, as `next` has one per partition.
     #[serde(skip)]
     stamp_floor: BTreeMap<String, i64>,
+    /// Share-partitions' logged state, by `share_key`, never more than
+    /// [`SHARE_CAP`]. In the `SHARES` table.
+    #[serde(skip)]
+    shares: BTreeMap<String, camus_share::Logged>,
     #[serde(skip)]
     heads: Heads,
     #[serde(skip)]
     dirty: Dirty,
 }
 
-/// What a snapshot carries besides openraft's meta. Stamps come last, so a
-/// broker that predates them reads this as [`SnapshotDataV2`] and ignores
-/// them.
+/// What a snapshot carries besides openraft's meta. Each addition comes
+/// last, so a broker that predates it reads the older shape and ignores it:
+/// stamps ([`SnapshotDataV2`]), then share state ([`SnapshotDataV3`]).
 #[derive(Serialize, Deserialize)]
 struct SnapshotData {
     next: BTreeMap<String, i64>,
@@ -354,6 +371,20 @@ struct SnapshotData {
     /// Each stamped head's stamp, by storage key.
     stamps: Vec<(u64, i64)>,
     /// Each partition's last applied stamp.
+    stamp_floor: BTreeMap<String, i64>,
+    /// Share-partitions' logged state (ADR 0026, step 2b).
+    shares: BTreeMap<String, camus_share::Logged>,
+}
+
+/// Snapshot body from before share state.
+#[derive(Serialize, Deserialize)]
+struct SnapshotDataV3 {
+    next: BTreeMap<String, i64>,
+    heads: Vec<Head>,
+    bytes: Vec<(u64, serde_bytes::ByteBuf)>,
+    producers: BTreeMap<String, camus_protocol::idempotence::ProducerSeq>,
+    txn_spans: BTreeMap<String, OpenSpan>,
+    stamps: Vec<(u64, i64)>,
     stamp_floor: BTreeMap<String, i64>,
 }
 
@@ -384,6 +415,18 @@ fn decode_snapshot(data: &[u8]) -> Result<SnapshotData, &'static str> {
     if let Ok(parsed) = camus_raft::codec::decode(data) {
         return Ok(parsed);
     }
+    if let Ok(old) = camus_raft::codec::decode::<SnapshotDataV3>(data) {
+        return Ok(SnapshotData {
+            next: old.next,
+            heads: old.heads,
+            bytes: old.bytes,
+            producers: old.producers,
+            txn_spans: old.txn_spans,
+            stamps: old.stamps,
+            stamp_floor: old.stamp_floor,
+            shares: BTreeMap::new(),
+        });
+    }
     if let Ok(old) = camus_raft::codec::decode::<SnapshotDataV2>(data) {
         return Ok(SnapshotData {
             next: old.next,
@@ -393,6 +436,7 @@ fn decode_snapshot(data: &[u8]) -> Result<SnapshotData, &'static str> {
             txn_spans: old.txn_spans,
             stamps: Vec::new(),
             stamp_floor: BTreeMap::new(),
+            shares: BTreeMap::new(),
         });
     }
     let old: SnapshotDataV1 = camus_raft::codec::decode(data).map_err(|_| "snapshot")?;
@@ -404,6 +448,7 @@ fn decode_snapshot(data: &[u8]) -> Result<SnapshotData, &'static str> {
         txn_spans: BTreeMap::new(),
         stamps: Vec::new(),
         stamp_floor: BTreeMap::new(),
+        shares: BTreeMap::new(),
     })
 }
 
@@ -452,6 +497,20 @@ impl Machine {
         })
     }
 
+    /// A share-partition's logged state, as applied here.
+    pub fn share_state(
+        &self,
+        group: &str,
+        topic_id: &[u8; 16],
+        partition: i32,
+    ) -> Option<camus_share::Logged> {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state
+            .shares
+            .get(&share_key(topic_id, partition, group))
+            .cloned()
+    }
+
     /// Inclusive start and exclusive end of this producer's open span.
     pub fn txn_span(
         &self,
@@ -497,7 +556,7 @@ impl Machine {
     /// the last flush. Blocks on disk: call it off the async runtime.
     pub fn flush(&self) -> Result<(), StorageError<NodeId>> {
         let _gate = self.flushing.lock().expect("wal flush");
-        let (meta, next, producers, spans, floors, dirty) = {
+        let (meta, next, producers, spans, floors, shares, dirty) = {
             let mut state = self.state.lock().expect("wal state");
             if state.dirty.is_empty() {
                 return Ok(());
@@ -545,9 +604,26 @@ impl Machine {
                 .iter()
                 .map(|key| (key.clone(), state.stamp_floor.get(key).copied()))
                 .collect();
-            (meta, next, producers, spans, floors, dirty)
+            let shares = dirty
+                .shares
+                .iter()
+                .map(|key| {
+                    let raw = state
+                        .shares
+                        .get(key)
+                        .map(|logged| {
+                            camus_raft::codec::encode(logged)
+                                .map_err(|err| io(ErrorSubject::StateMachine, &err))
+                        })
+                        .transpose()?;
+                    Ok((key.clone(), raw))
+                })
+                .collect::<Result<Vec<_>, StorageError<NodeId>>>()?;
+            (meta, next, producers, spans, floors, shares, dirty)
         };
-        let written = write_changes(&self.db, &meta, &next, &producers, &spans, &floors, &dirty);
+        let written = write_changes(
+            &self.db, &meta, &next, &producers, &spans, &floors, &shares, &dirty,
+        );
         if written.is_err() {
             self.state.lock().expect("wal state").dirty.restore(dirty);
         }
@@ -901,6 +977,17 @@ fn load_state(db: &Database) -> Result<State, StorageError<NodeId>> {
         }
         Err(e) => return Err(err(&e)),
     }
+    match txn.open_table(SHARES) {
+        Ok(table) => {
+            for row in table.iter().map_err(|e| err(&e))? {
+                let (key, raw) = row.map_err(|e| err(&e))?;
+                let logged = camus_raft::codec::decode(raw.value()).map_err(|e| err(&e))?;
+                state.shares.insert(key.value().to_string(), logged);
+            }
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => {}
+        Err(e) => return Err(err(&e)),
+    }
     let heads = match txn.open_table(HEADS) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(state),
@@ -960,6 +1047,7 @@ fn write_changes(
     producers: &[(String, Option<Vec<u8>>)],
     spans: &[(String, Option<Vec<u8>>)],
     floors: &[(String, Option<i64>)],
+    shares: &[(String, Option<Vec<u8>>)],
     dirty: &Dirty,
 ) -> Result<(), StorageError<NodeId>> {
     let err = |err: &dyn std::error::Error| io(ErrorSubject::StateMachine, err);
@@ -988,6 +1076,14 @@ fn write_changes(
             match raw {
                 Some(raw) => open.insert(key.as_str(), raw.as_slice()).map(|_| ()),
                 None => open.remove(key.as_str()).map(|_| ()),
+            }
+            .map_err(|e| err(&e))?;
+        }
+        let mut logged = txn.open_table(SHARES).map_err(|e| err(&e))?;
+        for (key, raw) in shares {
+            match raw {
+                Some(raw) => logged.insert(key.as_str(), raw.as_slice()).map(|_| ()),
+                None => logged.remove(key.as_str()).map(|_| ()),
             }
             .map_err(|e| err(&e))?;
         }
@@ -1052,9 +1148,29 @@ fn in_term(command: Command, entry_term: u64) -> Command {
                 Vec::new()
             },
         },
+        // A share update built under another term may be stale: it applies
+        // as a refusal, the same on every replica.
+        Command::ShareUpdate {
+            group,
+            topic_id,
+            partition,
+            start,
+            ranges,
+            term,
+        } if term != entry_term => Command::ShareUpdate {
+            group,
+            topic_id,
+            partition,
+            start,
+            ranges,
+            term: STALE_SHARE_TERM,
+        },
         command => command,
     }
 }
+
+/// The term a stale share update applies with: never a real term.
+const STALE_SHARE_TERM: u64 = u64::MAX;
 
 fn apply_one(state: &mut State, command: Command, log_index: u64, offsets: &[u64]) -> Response {
     apply_at(state, command, log_index, 0, offsets, None)
@@ -1299,7 +1415,42 @@ fn apply_at(
                 stamp: None,
             }
         }
+        Command::ShareUpdate {
+            group,
+            topic_id,
+            partition,
+            start,
+            ranges,
+            term,
+        } => {
+            let key = share_key(&topic_id, partition, &group);
+            let error_code = if term == STALE_SHARE_TERM
+                || (!state.shares.contains_key(&key) && state.shares.len() >= SHARE_CAP)
+            {
+                SHARE_REFUSED
+            } else {
+                state
+                    .shares
+                    .entry(key.clone())
+                    .or_insert_with(|| camus_share::Logged::new(start))
+                    .apply(start, &ranges);
+                state.dirty.shares.insert(key);
+                0
+            };
+            Response {
+                base_offset: -1,
+                error_code,
+                each: Vec::new(),
+                stamp: None,
+            }
+        }
     }
+}
+
+/// A share-partition's key: `{topic id hex}/{partition}/{group}`.
+fn share_key(topic_id: &[u8; 16], partition: i32, group: &str) -> String {
+    let hex: String = topic_id.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{hex}/{partition}/{group}")
 }
 
 fn io(subject: ErrorSubject<NodeId>, err: &dyn std::error::Error) -> StorageError<NodeId> {
@@ -1330,6 +1481,7 @@ impl RaftSnapshotBuilder<TypeConfig> for Arc<Machine> {
                         .filter_map(|head| Some((head.key(), head.stamp?)))
                         .collect(),
                     stamp_floor: state.stamp_floor.clone(),
+                    shares: state.shares.clone(),
                 },
                 state.last_applied,
                 state.membership.clone().unwrap_or_default(),
@@ -1464,6 +1616,7 @@ impl RaftStateMachine<TypeConfig> for Arc<Machine> {
             producers: parsed.producers,
             txn_spans: parsed.txn_spans,
             stamp_floor: parsed.stamp_floor,
+            shares: parsed.shares,
             heads,
             dirty: Dirty::default(),
         };
@@ -1495,6 +1648,14 @@ impl RaftStateMachine<TypeConfig> for Arc<Machine> {
                 for (key, span) in &state.txn_spans {
                     let raw = camus_raft::codec::encode(span).map_err(|e| err(&e))?;
                     open.insert(key.as_str(), raw.as_slice())
+                        .map_err(|e| err(&e))?;
+                }
+                let mut logged = txn.open_table(SHARES).map_err(|e| err(&e))?;
+                logged.retain(|_, _| false).map_err(|e| err(&e))?;
+                for (key, share) in &state.shares {
+                    let raw = camus_raft::codec::encode(share).map_err(|e| err(&e))?;
+                    logged
+                        .insert(key.as_str(), raw.as_slice())
                         .map_err(|e| err(&e))?;
                 }
                 let mut heads = txn.open_table(HEADS).map_err(|e| err(&e))?;
@@ -2001,6 +2162,164 @@ mod tests {
         txn_spans: BTreeMap<String, OpenSpan>,
     }
 
+    fn share_update(group: &str, start: i64, ranges: &[(i64, i64, u8, u16)]) -> Command {
+        Command::ShareUpdate {
+            term: 1,
+            group: group.into(),
+            topic_id: [3u8; 16],
+            partition: 1,
+            start,
+            ranges: ranges
+                .iter()
+                .map(|(first, last, state, count)| camus_share::LoggedRange {
+                    first: *first,
+                    last: *last,
+                    state: *state,
+                    count: *count,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn share_updates_merge_and_stop_at_the_cap() -> Result<(), String> {
+        let mut state = State::default();
+        let first = apply_one(&mut state, share_update("g", 0, &[(0, 9, 0, 1)]), 1, &[]);
+        let second = apply_one(&mut state, share_update("g", 3, &[(0, 2, 2, 1)]), 2, &[]);
+        if first.error_code != 0 || second.error_code != 0 {
+            return Err(format!("refused: {first:?} {second:?}"));
+        }
+        let key = share_key(&[3u8; 16], 1, "g");
+        let logged = state.shares.get(&key).cloned().ok_or("missing")?;
+        if logged.start != 3
+            || logged.ranges
+                != vec![camus_share::LoggedRange {
+                    first: 3,
+                    last: 9,
+                    state: 0,
+                    count: 1,
+                }]
+        {
+            return Err(format!("merged {logged:?}"));
+        }
+        if !state.dirty.shares.contains(&key) {
+            return Err("not marked for the next flush".into());
+        }
+        // Past the cap, a new share-partition is refused; known ones go on.
+        for index in 0..SHARE_CAP {
+            state
+                .shares
+                .insert(format!("filler/{index}"), camus_share::Logged::new(0));
+        }
+        let refused = apply_one(
+            &mut state,
+            share_update("other", 0, &[(0, 0, 2, 1)]),
+            3,
+            &[],
+        );
+        let known = apply_one(&mut state, share_update("g", 4, &[]), 4, &[]);
+        if refused.error_code != SHARE_REFUSED || known.error_code != 0 {
+            return Err(format!("cap: {refused:?} {known:?}"));
+        }
+        if state
+            .shares
+            .contains_key(&share_key(&[3u8; 16], 1, "other"))
+        {
+            return Err("a refused share-partition was stored".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_update_from_another_term_is_refused() -> Result<(), String> {
+        let mut state = State::default();
+        let stale = in_term(share_update("g", 0, &[(0, 4, 2, 1)]), 2);
+        let refused = apply_one(&mut state, stale, 1, &[]);
+        if refused.error_code != SHARE_REFUSED || !state.shares.is_empty() {
+            return Err(format!("a stale update applied: {refused:?}"));
+        }
+        let current = in_term(share_update("g", 0, &[(0, 4, 2, 1)]), 1);
+        let applied = apply_one(&mut state, current, 2, &[]);
+        if applied.error_code != 0 || state.shares.is_empty() {
+            return Err(format!("a current update was refused: {applied:?}"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn share_state_survives_a_flush_and_a_reopen() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let open = || -> Result<Arc<Machine>, Box<dyn std::error::Error>> {
+            let log = camus_raft::SegmentLogStore::open(dir.path().join("log"))?;
+            Ok(Arc::new(Machine::open(
+                &dir.path().join("state.redb"),
+                log,
+            )?))
+        };
+        let mut machine = open()?;
+        let entry = openraft::Entry {
+            log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
+            payload: EntryPayload::Normal(share_update("g", 2, &[(2, 5, 4, 5)])),
+        };
+        openraft::storage::RaftStateMachine::apply(&mut machine, [entry]).await?;
+        machine.flush()?;
+        drop(machine);
+        let reopened = open()?;
+        let logged = reopened
+            .share_state("g", &[3u8; 16], 1)
+            .ok_or("not reloaded")?;
+        assert_eq!(logged.start, 2);
+        assert_eq!(logged.ranges.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_carry_share_state_and_older_ones_still_install(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let next: BTreeMap<String, i64> = [("p/0".to_string(), 4)].into_iter().collect();
+        let mut logged = camus_share::Logged::new(5);
+        logged.apply(
+            5,
+            &[camus_share::LoggedRange {
+                first: 6,
+                last: 7,
+                state: 2,
+                count: 1,
+            }],
+        );
+        let shares: BTreeMap<String, camus_share::Logged> =
+            [("k".to_string(), logged)].into_iter().collect();
+        let body = SnapshotData {
+            next: next.clone(),
+            heads: Vec::new(),
+            bytes: Vec::new(),
+            producers: BTreeMap::new(),
+            txn_spans: BTreeMap::new(),
+            stamps: Vec::new(),
+            stamp_floor: BTreeMap::new(),
+            shares: shares.clone(),
+        };
+        let bytes = camus_raft::codec::encode(&body)?;
+        assert_eq!(decode_snapshot(&bytes)?.shares, shares);
+        // A broker that predates share state reads the new body and ignores it.
+        let old_reader: SnapshotDataV3 = camus_raft::codec::decode(&bytes)?;
+        assert_eq!(old_reader.next, next);
+        // A body written before share state installs with none.
+        let before = camus_raft::codec::encode(&SnapshotDataV3 {
+            next: next.clone(),
+            heads: Vec::new(),
+            bytes: Vec::new(),
+            producers: BTreeMap::new(),
+            txn_spans: BTreeMap::new(),
+            stamps: vec![(9, 1_100)],
+            stamp_floor: BTreeMap::new(),
+        })?;
+        let read = decode_snapshot(&before)?;
+        assert_eq!((read.next, read.stamps), (next, vec![(9, 1_100)]));
+        assert!(read.shares.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn snapshots_with_and_without_stamps_read_both_ways() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -2014,6 +2333,7 @@ mod tests {
             txn_spans: BTreeMap::new(),
             stamps: vec![(9, 1_100)],
             stamp_floor: floor.clone(),
+            shares: BTreeMap::new(),
         };
         let bytes = camus_raft::codec::encode(&stamped)?;
         let read = decode_snapshot(&bytes)?;

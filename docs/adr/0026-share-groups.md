@@ -626,3 +626,113 @@ Step 2, `ShareFetch` and `ShareAcknowledge` handlers, 2026-12-27.
   - an unknown topic is answered without ending the wait;
   - on three brokers, a follower names the leader and its endpoint.
 
+Step 2b, part 1: share state in the WAL for `wal` topics, 2026-12-27.
+
+- **The logged form.** `camus_share::Logged` is a share-partition's
+  logged state: its start offset, and every range a logged change set,
+  with its state and delivery count. That is what Kafka's share
+  coordinator keeps.
+  - `restore` rebuilds a share-partition from it with nothing acquired.
+    Offsets between the start and the last logged one that no range
+    covers were out, or never delivered, when the log was written, and
+    become available again, never delivered. As in Kafka, a failover
+    loses acquisitions but never a settled record.
+- **The WAL command.** `ShareUpdate` (log position 7) carries one
+  share-partition's changed ranges and the start offset they leave.
+  - The state machine merges them into the `shares` table, keyed by topic
+    id, partition and group, and flushed with the rest. Snapshots carry it
+    as a last field, so an older broker reads a new snapshot and ignores
+    the field (`SnapshotDataV3`), and an older snapshot installs with no
+    share state.
+  - At most 65,536 share-partitions per shard; an update for a new one
+    past that is refused with `UNKNOWN_SERVER_ERROR`.
+- **The gate.** A shard logs share updates only once every member has
+  written `capability/logs-share-updates/{node}`, since an older voter
+  would stop at the entry. `camus_share_logging_shards` counts the shards
+  that do. Until then, and for `r2` topics, share state stays in memory.
+- **Logging, as designed above.**
+  - Under the share-partition lock, the broker builds an update, queues
+    it with `client_write_ff`, which keeps call order, and applies it.
+  - A spawned task waits for the commit and publishes it on a watch, so
+    a caller that goes away cannot strand a waiter.
+  - An ack is answered when its entry commits. A fetch that acquired
+    records waits for every entry queued before it, so no record goes out
+    before the release or expiry that freed it is durable.
+  - A failed write marks the share-partition, and its next use rebuilds it
+    from the log, which is Kafka's rollback.
+  - A lock expiry stands even if its write fails, as in Kafka.
+- **Rebuild.** A share-partition missing on the leader, built under an
+  older leader epoch or another WAL term, or marked failed, is rebuilt from
+  the logged state, read after confirming leadership.
+  - Builds of one share-partition run one at a time, behind 64 striped
+    locks.
+  - The state being replaced is retired first, so nothing more is logged
+    from it.
+  - The rebuild waits until every update the old state queued has resolved,
+    whether committed or failed. Otherwise a rebuild in the same term could
+    read the log before an acknowledged update committed, and hand those
+    records out again.
+  - Eviction at the share-partition cap considers every group with no
+    session on the broker. It takes a share-partition only if its lock is
+    free and nothing it queued is in flight, and retires it first.
+  - A fetch that found state which has since been retired hands out
+    nothing from it.
+  - A rebuild waits at most 2 seconds for the old state to settle, then
+    answers a retriable error, so a shard without a quorum doesn't hold a
+    build lock. Only when nothing is
+  logged does it start at `share.auto.offset.reset`.
+- **Fencing.** A share-partition records the shard's Raft term when it is
+  built, and `ShareUpdate` carries it. Under any other term the broker logs
+  nothing from it and rebuilds it, and apply refuses an update whose entry
+  landed in another term, the same on every replica. So a broker
+  that loses leadership and wins it back cannot log from stale state over
+  what another leader logged. The logged start only moves forward, as
+  Kafka's share coordinator takes the larger start.
+- **No unlogged state on `wal` topics.** While a shard does not log share
+  updates, just after a restart or while a member is on an older release,
+  a `wal` topic answers `LEADER_NOT_AVAILABLE`, which clients retry. Its
+  state is never kept in memory only. Once a shard has logged share
+  updates, a broker on an older release cannot read that log, as with
+  clock stamps, so do not downgrade past this release.
+- **Commit tracking.** Updates are numbered.
+  - A reply is successful only when every update up to its own has
+    committed, so a later commit never hides an earlier failure after a
+    leader change.
+  - Waits end after 15 seconds with `REQUEST_TIMED_OUT`, as produce does
+    without a quorum.
+  - At most 1,024 updates per share-partition wait for their commit; past
+    that, new ones answer `LEADER_NOT_AVAILABLE`.
+  - Ending a session does not wait for its releases.
+- **Not yet: deleting logged state.** Nothing removes a share-partition's
+  logged state when its topic or group is deleted, so a shard's 65,536 cap
+  only fills. Camus cannot delete share groups yet. Step 3 adds a cleanup
+  command with `DeleteShareGroupOffsets`, group deletion, and topic
+  deletion.
+- **Tests:**
+  - `camus-share` `tests/logged.rs`:
+    - a rebuilt share-partition keeps the logged states and counts, and
+      hands out unlogged offsets fresh;
+    - a fully settled log starts past everything;
+    - merging and trimming;
+    - the postcard round trip.
+  - `camus-wal`:
+    - updates merge and stop at the cap;
+    - share state survives a flush and a reopen;
+    - snapshots carry it both ways;
+    - log position 7 is pinned.
+  - Broker unit tests:
+    - a later commit never hides an earlier failure;
+    - a retired share-partition waits for its queued updates.
+    - eviction retires what it takes, and never takes held or unsettled
+      state.
+  - `camus-wal`: a share update from another term is refused.
+  - `camus-share`:
+    - the one-pass merge matches a per-offset model over random updates;
+    - a change before a later range leaves that range where it was;
+    - the start never moves back.
+  - `it share_fetch::`:
+    - a `wal` topic is refused while its shard does not log share updates;
+    - acknowledgements survive a broker restart;
+    - a new shard leader, after the old one is killed, rebuilds from the
+      WAL and hands out only the released record, at count 2.
+
