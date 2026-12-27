@@ -131,6 +131,8 @@ const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
 const CONFIG_SOURCE_TOPIC: i8 = 1;
 const CONFIG_SOURCE_BROKER: i8 = 4;
 const CONFIG_SOURCE_DEFAULT: i8 = 5;
+/// Kafka's `GROUP_CONFIG` config source: a group's own override.
+const CONFIG_SOURCE_GROUP: i8 = 8;
 /// `DescribeConfigs` resource type of a broker.
 const BROKER_RESOURCE: i8 = 4;
 const SASL_MECHANISM: i16 = 33;
@@ -188,6 +190,10 @@ fn commit_stamp() -> Option<i64> {
     }
     Some(R2_CLOCK.get()?.now()?.latest_us)
 }
+
+/// Whether every metadata member applies group configs (ADR 0026), as the
+/// capability gate last found.
+pub static GROUP_CONFIGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether every metadata member applies `StampExtentsAt`, as `gate_stamps`
 /// last found (ADR 0018, phase 3).
@@ -3329,6 +3335,55 @@ impl Kafka {
         self.node.read_local(&format!("id/{id}")).ok().flatten()
     }
 
+    /// A group's share configs for `DescribeConfigs` (ADR 0026): each one
+    /// Camus honors, with its override as a group config (source 8) or its
+    /// default (source 5).
+    fn group_configs(
+        &self,
+        group: &str,
+        wanted: Option<&[StrBytes]>,
+        synonyms: bool,
+    ) -> Vec<DescribeConfigsResourceResult> {
+        use camus_metadata::group_config::{self, Kind};
+        let raw = self
+            .node
+            .read_local(&group_config::key(group))
+            .ok()
+            .flatten();
+        let overrides = group_config::parse(raw.as_deref()).unwrap_or_default();
+        let wanted = wanted.filter(|keys| !keys.is_empty());
+        group_config::SPECS
+            .iter()
+            .filter(|spec| wanted.is_none_or(|keys| keys.iter().any(|key| key.as_str() == spec.name)))
+            .map(|spec| {
+                let value = group_config::value(&overrides, spec.name);
+                let source = if overrides.contains_key(spec.name) {
+                    CONFIG_SOURCE_GROUP
+                } else {
+                    CONFIG_SOURCE_DEFAULT
+                };
+                let mut out = DescribeConfigsResourceResult::default();
+                out.name = StrBytes::from_static_str(spec.name);
+                out.value = Some(StrBytes::from_string(value.clone()));
+                out.config_source = source;
+                // Kafka's config types: 1 boolean, 2 string, 3 int.
+                out.config_type = match spec.kind {
+                    Kind::Bool => 1,
+                    Kind::Int { .. } => 3,
+                    Kind::Only(_) | Kind::OffsetReset => 2,
+                };
+                if synonyms {
+                    let mut synonym = camus_protocol::messages::describe_configs_response::DescribeConfigsSynonym::default();
+                    synonym.name = StrBytes::from_static_str(spec.name);
+                    synonym.value = Some(StrBytes::from_string(value));
+                    synonym.source = source;
+                    out.synonyms.push(synonym);
+                }
+                out
+            })
+            .collect()
+    }
+
     fn describe_configs(&self, header: &RequestHeader, buf: &mut Bytes, caller: &Caller) -> Reply {
         let Ok(request) = DescribeConfigsRequest::decode(buf, header.request_api_version) else {
             return Reply::Close;
@@ -3378,6 +3433,21 @@ impl Kafka {
                             out
                         })
                         .collect();
+                }
+            } else if resource.resource_type == camus_metadata::GROUP_CONFIG_RESOURCE {
+                let group = resource.resource_name.as_str();
+                if !self.allows(caller, auth::GROUP, group, auth::DESCRIBE_CONFIGS) {
+                    result.error_code = auth::GROUP_FAILED;
+                } else if group.is_empty() {
+                    result.error_code = INVALID_REQUEST;
+                    result.error_message =
+                        Some(StrBytes::from_static_str("Group name must not be empty"));
+                } else {
+                    result.configs = self.group_configs(
+                        group,
+                        resource.configuration_keys.as_deref(),
+                        request.include_synonyms,
+                    );
                 }
             } else if resource.resource_type != 2 {
                 result.error_code = INVALID_REQUEST;

@@ -23,6 +23,7 @@ mod ecosystem;
 mod epochs;
 mod extent_cost;
 mod extents;
+mod group_configs;
 mod group_failover;
 mod groups;
 mod latency;

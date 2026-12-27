@@ -160,13 +160,14 @@ impl Kafka {
         if !self.leader() {
             return configs_error(&request, header, NOT_CONTROLLER, false);
         }
-        let allowed: Vec<bool> = request
+        let denials: Vec<Option<i16>> = request
             .resources
             .iter()
             .map(|resource| {
-                self.may_alter_configs(caller, resource.resource_type, &resource.resource_name)
+                self.config_denial(caller, resource.resource_type, &resource.resource_name)
             })
             .collect();
+        let allowed: Vec<bool> = denials.iter().map(Option::is_none).collect();
         let changes = request
             .resources
             .iter()
@@ -188,40 +189,106 @@ impl Kafka {
                 replace: true,
             })
             .collect::<Vec<_>>();
-        let (items, messages) = self.apply_config_changes(&allowed, changes).await;
+        let (items, messages) = self.apply_config_changes(&denials, changes).await;
         configs_from(&request, header, items, messages)
     }
 
-    /// Kafka needs ALTER_CONFIGS on a topic. Other resource types are left to
-    /// the metadata command, which rejects them.
-    fn may_alter_configs(&self, caller: &Caller, resource_type: i8, name: &str) -> bool {
-        resource_type != auth::TOPIC || self.allows(caller, auth::TOPIC, name, auth::ALTER_CONFIGS)
+    /// Why a config change for this resource is refused before it reaches
+    /// the metadata group, if it is. Kafka needs ALTER_CONFIGS on the topic
+    /// or group. A group change also waits until every metadata member
+    /// applies group configs, or members would store different things.
+    /// Other resource types are left to the metadata command, which rejects
+    /// them.
+    fn config_denial(&self, caller: &Caller, resource_type: i8, name: &str) -> Option<i16> {
+        match resource_type {
+            auth::TOPIC if !self.allows(caller, auth::TOPIC, name, auth::ALTER_CONFIGS) => {
+                Some(auth::TOPIC_FAILED)
+            }
+            camus_metadata::GROUP_CONFIG_RESOURCE => {
+                if !self.allows(caller, auth::GROUP, name, auth::ALTER_CONFIGS) {
+                    Some(auth::GROUP_FAILED)
+                } else if !super::GROUP_CONFIGS.load(std::sync::atomic::Ordering::Acquire) {
+                    Some(camus_metadata::mirror::INVALID_REQUEST)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Commit the allowed config changes and return one item and message per
-    /// request row, with `TOPIC_AUTHORIZATION_FAILED` for the rest.
+    /// request row, with each refused row's own code.
     async fn apply_config_changes(
         &self,
-        allowed: &[bool],
+        denials: &[Option<i16>],
         changes: Vec<ConfigChange>,
     ) -> (Vec<Item>, Vec<Option<String>>) {
+        let allowed: Vec<bool> = denials.iter().map(Option::is_none).collect();
         let checked = self.config_messages(&changes);
-        let items = if changes.is_empty() {
-            Vec::new()
-        } else {
-            items_of(
-                self.node
-                    .apply(Command::AlterConfigs { changes })
-                    .await
-                    .ok(),
-            )
-        };
+        // Group changes have their own command (ADR 0026); the results go
+        // back in request order.
+        let is_group: Vec<bool> = changes
+            .iter()
+            .map(|change| change.resource_type == camus_metadata::GROUP_CONFIG_RESOURCE)
+            .collect();
+        let (groups, others): (Vec<ConfigChange>, Vec<ConfigChange>) = changes
+            .into_iter()
+            .partition(|change| change.resource_type == camus_metadata::GROUP_CONFIG_RESOURCE);
+        let mut group_items = self.config_items(groups, true).await.into_iter();
+        let mut other_items = self.config_items(others, false).await.into_iter();
+        let unavailable = Item { code: 6, low: 0 };
+        let items: Vec<Item> = is_group
+            .iter()
+            .map(|group| {
+                let next = if *group {
+                    group_items.next()
+                } else {
+                    other_items.next()
+                };
+                next.unwrap_or(Item {
+                    code: unavailable.code,
+                    low: 0,
+                })
+            })
+            .collect();
         let mut checked = checked.into_iter();
         let messages = allowed
             .iter()
             .map(|ok| if *ok { checked.next().flatten() } else { None })
             .collect();
-        (merge(allowed, items, auth::TOPIC_FAILED), messages)
+        let merged = merge(&allowed, items, auth::TOPIC_FAILED)
+            .into_iter()
+            .zip(denials)
+            .map(|(item, denied)| match denied {
+                Some(code) => Item {
+                    code: *code,
+                    low: 0,
+                },
+                None => item,
+            })
+            .collect();
+        (merged, messages)
+    }
+
+    /// Commit `changes` as one command, `AlterGroupConfigs` for groups and
+    /// `AlterConfigs` otherwise, and return one item per change.
+    async fn config_items(&self, changes: Vec<ConfigChange>, groups: bool) -> Vec<Item> {
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        let wanted = changes.len();
+        let command = if groups {
+            Command::AlterGroupConfigs { changes }
+        } else {
+            Command::AlterConfigs { changes }
+        };
+        let items = items_of(self.node.apply(command).await.ok());
+        if items.len() == wanted {
+            items
+        } else {
+            vec![Item { code: 6, low: 0 }; wanted]
+        }
     }
 
     /// Why each change would be rejected, checked against this broker's copy
@@ -230,6 +297,18 @@ impl Kafka {
         changes
             .iter()
             .map(|change| {
+                if change.resource_type == camus_metadata::GROUP_CONFIG_RESOURCE {
+                    let key = camus_metadata::group_config::key(&change.name);
+                    let raw = self.node.read_local(&key).ok().flatten();
+                    let overrides = camus_metadata::group_config::parse(raw.as_deref()).ok()?;
+                    return camus_metadata::group_config::apply(
+                        &overrides,
+                        &change.edits,
+                        change.replace,
+                    )
+                    .err()
+                    .map(|rejected| rejected.message);
+                }
                 let topic = self.topic(&change.name)?;
                 camus_metadata::config::apply_change(&topic, &change.edits, change.replace)
                     .err()
@@ -251,13 +330,14 @@ impl Kafka {
         if !self.leader() {
             return incremental_error(&request, header, NOT_CONTROLLER);
         }
-        let allowed: Vec<bool> = request
+        let denials: Vec<Option<i16>> = request
             .resources
             .iter()
             .map(|resource| {
-                self.may_alter_configs(caller, resource.resource_type, &resource.resource_name)
+                self.config_denial(caller, resource.resource_type, &resource.resource_name)
             })
             .collect();
+        let allowed: Vec<bool> = denials.iter().map(Option::is_none).collect();
         let changes = request
             .resources
             .iter()
@@ -279,7 +359,7 @@ impl Kafka {
                 replace: false,
             })
             .collect::<Vec<_>>();
-        let (items, messages) = self.apply_config_changes(&allowed, changes).await;
+        let (items, messages) = self.apply_config_changes(&denials, changes).await;
         let mut response = IncrementalAlterConfigsResponse::default();
         for ((resource, item), message) in request.resources.iter().zip(items).zip(messages) {
             let mut row = camus_protocol::messages::incremental_alter_configs_response::AlterConfigsResourceResponse::default();
