@@ -1148,9 +1148,29 @@ fn in_term(command: Command, entry_term: u64) -> Command {
                 Vec::new()
             },
         },
+        // A share update built under another term may be stale: it applies
+        // as a refusal, the same on every replica.
+        Command::ShareUpdate {
+            group,
+            topic_id,
+            partition,
+            start,
+            ranges,
+            term,
+        } if term != entry_term => Command::ShareUpdate {
+            group,
+            topic_id,
+            partition,
+            start,
+            ranges,
+            term: STALE_SHARE_TERM,
+        },
         command => command,
     }
 }
+
+/// The term a stale share update applies with: never a real term.
+const STALE_SHARE_TERM: u64 = u64::MAX;
 
 fn apply_one(state: &mut State, command: Command, log_index: u64, offsets: &[u64]) -> Response {
     apply_at(state, command, log_index, 0, offsets, None)
@@ -1401,9 +1421,11 @@ fn apply_at(
             partition,
             start,
             ranges,
+            term,
         } => {
             let key = share_key(&topic_id, partition, &group);
-            let error_code = if !state.shares.contains_key(&key) && state.shares.len() >= SHARE_CAP
+            let error_code = if term == STALE_SHARE_TERM
+                || (!state.shares.contains_key(&key) && state.shares.len() >= SHARE_CAP)
             {
                 SHARE_REFUSED
             } else {
@@ -2142,6 +2164,7 @@ mod tests {
 
     fn share_update(group: &str, start: i64, ranges: &[(i64, i64, u8, u16)]) -> Command {
         Command::ShareUpdate {
+            term: 1,
             group: group.into(),
             topic_id: [3u8; 16],
             partition: 1,
@@ -2203,6 +2226,22 @@ mod tests {
             .contains_key(&share_key(&[3u8; 16], 1, "other"))
         {
             return Err("a refused share-partition was stored".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_update_from_another_term_is_refused() -> Result<(), String> {
+        let mut state = State::default();
+        let stale = in_term(share_update("g", 0, &[(0, 4, 2, 1)]), 2);
+        let refused = apply_one(&mut state, stale, 1, &[]);
+        if refused.error_code != SHARE_REFUSED || !state.shares.is_empty() {
+            return Err(format!("a stale update applied: {refused:?}"));
+        }
+        let current = in_term(share_update("g", 0, &[(0, 4, 2, 1)]), 1);
+        let applied = apply_one(&mut state, current, 2, &[]);
+        if applied.error_code != 0 || state.shares.is_empty() {
+            return Err(format!("a current update was refused: {applied:?}"));
         }
         Ok(())
     }

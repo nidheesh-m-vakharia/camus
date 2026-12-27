@@ -663,10 +663,21 @@ Step 2b, part 1: share state in the WAL for `wal` topics, 2026-12-27.
   - A lock expiry stands even if its write fails, as in Kafka.
 - **Rebuild.** A share-partition missing on the leader, built under an
   older leader epoch or another WAL term, or marked failed, is rebuilt from
-  the logged state, read after confirming leadership. Only when nothing is
+  the logged state, read after confirming leadership.
+  - Builds of one share-partition run one at a time, behind 64 striped
+    locks.
+  - The state being replaced is retired first, so nothing more is logged
+    from it.
+  - The rebuild waits until every update the old state queued has resolved,
+    whether committed or failed. Otherwise a rebuild in the same term could
+    read the log before an acknowledged update committed, and hand those
+    records out again.
+  - Eviction at the share-partition cap skips state with updates in flight. Only when nothing is
   logged does it start at `share.auto.offset.reset`.
 - **Fencing.** A share-partition records the shard's Raft term when it is
-  built. Under any other term it logs nothing and is rebuilt. So a broker
+  built, and `ShareUpdate` carries it. Under any other term the broker logs
+  nothing from it and rebuilds it, and apply refuses an update whose entry
+  landed in another term, the same on every replica. So a broker
   that loses leadership and wins it back cannot log from stale state over
   what another leader logged. The logged start only moves forward, as
   Kafka's share coordinator takes the larger start.
@@ -702,7 +713,10 @@ Step 2b, part 1: share state in the WAL for `wal` topics, 2026-12-27.
     - share state survives a flush and a reopen;
     - snapshots carry it both ways;
     - log position 7 is pinned.
-  - Broker unit test: a later commit never hides an earlier failure.
+  - Broker unit tests:
+    - a later commit never hides an earlier failure;
+    - a retired share-partition waits for its queued updates.
+  - `camus-wal`: a share update from another term is refused.
   - `camus-share`:
     - the one-pass merge matches a per-offset model over random updates;
     - a change before a later range leaves that range where it was;

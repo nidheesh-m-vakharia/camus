@@ -302,6 +302,10 @@ pub enum Command {
         start: i64,
         /// The changed ranges.
         ranges: Vec<camus_share::LoggedRange>,
+        /// The term the leader built this share-partition's state in.
+        /// Applied only when the entry is in that same term: state built
+        /// under an earlier leadership may be stale.
+        term: u64,
     },
 }
 
@@ -1258,6 +1262,7 @@ impl Shard {
         partition: i32,
         start: i64,
         ranges: Vec<camus_share::LoggedRange>,
+        term: u64,
     ) -> Result<SharePending, WriteError> {
         if !self.share_logging() {
             return Err(WriteError::Other(anyhow::anyhow!(
@@ -1273,6 +1278,7 @@ impl Shard {
             partition,
             start,
             ranges,
+            term,
         };
         let failed = Arc::clone(&self.storage_failed);
         let receiver = match self.raft.client_write_ff(command).await {
@@ -2114,6 +2120,7 @@ mod tests {
                 state: 2,
                 count: 1,
             }],
+            term: 3,
         };
         let bytes = camus_raft::codec::encode(&command)?;
         assert_eq!(bytes.first(), Some(&7));

@@ -127,6 +127,10 @@ pub(super) struct Progress {
     /// The first update that failed, and its code. Nothing at or past it
     /// counts as committed, and the share-partition is rebuilt.
     failed: Option<(u64, i16)>,
+    /// Updates whose outcome, commit or failure, is known.
+    resolved: u64,
+    /// Being replaced: nothing more is logged from this state.
+    retired: bool,
 }
 
 impl Progress {
@@ -179,9 +183,39 @@ impl Entry {
         }
     }
 
-    /// A logged update failed: rebuild this from the log before using it.
+    /// A logged update failed, or this is being replaced: rebuild it from
+    /// the log before using it, and log nothing more from it.
     fn failed(&self) -> bool {
-        self.logged.borrow().failed.is_some()
+        let progress = self.logged.borrow();
+        progress.failed.is_some() || progress.retired
+    }
+
+    /// Every update queued from this state has a known outcome.
+    fn settled(&self) -> bool {
+        self.logged.borrow().resolved >= self.queued.load(Ordering::Acquire)
+    }
+
+    /// Stop logging from this state and wait until every update it queued
+    /// has a known outcome. A rebuild reads the log only after this, so it
+    /// sees every update this state logged (ADR 0026, "Logging").
+    async fn retire(&self) -> Result<(), i16> {
+        self.logged.send_modify(|progress| progress.retired = true);
+        // A caller inside `share_log` holds the state lock until its update
+        // is numbered; once this lock is ours, the count is final.
+        drop(self.state.lock().await);
+        let queued = self.queued.load(Ordering::Acquire);
+        let mut progress = self.logged.subscribe();
+        let settled = tokio::time::timeout(
+            COMMIT_WAIT,
+            progress.wait_for(|progress| progress.resolved >= queued),
+        )
+        .await
+        .is_ok_and(|seen| seen.is_ok());
+        if settled {
+            Ok(())
+        } else {
+            Err(LEADER_NOT_AVAILABLE)
+        }
     }
 
     /// Wait until every update up to `seq` has committed.
@@ -221,14 +255,30 @@ impl Drop for FetchLock<'_> {
 pub(super) struct ShareState {
     sessions: Mutex<Sessions>,
     partitions: Mutex<HashMap<Key, Shared>>,
+    /// Builds of one share-partition run one at a time, so a rebuild waits
+    /// for the state it replaces and two never race. Striped, so the cost is
+    /// fixed whatever the number of share-partitions.
+    builds: [tokio::sync::Mutex<()>; BUILD_STRIPES],
 }
+
+/// Locks builds are spread over.
+const BUILD_STRIPES: usize = 64;
 
 impl ShareState {
     pub(super) fn new() -> Self {
         Self {
             sessions: Mutex::new(Sessions::new(MAX_SESSIONS, MAX_SESSION_PARTITIONS)),
+            builds: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             partitions: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn build_lock(&self, key: &Key) -> &tokio::sync::Mutex<()> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let stripe = usize::try_from(hasher.finish() % BUILD_STRIPES as u64).unwrap_or(0);
+        &self.builds[stripe]
     }
 
     fn get(&self, key: &Key) -> Option<Shared> {
@@ -262,10 +312,12 @@ impl ShareState {
             return;
         };
         if let Ok(mut partitions) = self.partitions.lock() {
+            // One with updates still in flight stays: a rebuild must see
+            // what it logged.
             let evict = partitions
-                .keys()
-                .find(|(group, ..)| *group == idle)
-                .cloned();
+                .iter()
+                .find(|((group, ..), entry)| *group == idle && entry.settled())
+                .map(|(key, _)| key.clone());
             if let Some(evict) = evict {
                 partitions.remove(&evict);
             }
@@ -438,7 +490,15 @@ impl Kafka {
             if self.share_current(&found, topic, partition) {
                 return Ok(found);
             }
-            // The leader moved since, or a write failed: rebuild.
+        }
+        let _build = self.share.build_lock(&key).lock().await;
+        if let Some(found) = self.share.get(&key) {
+            if self.share_current(&found, topic, partition) {
+                return Ok(found);
+            }
+            // The leader moved since, or a write failed: retire the old
+            // state, let everything it queued resolve, then rebuild.
+            found.retire().await?;
             self.share.drop_key(&key);
         }
         let epoch = self.partition_epoch(topic, partition);
@@ -477,11 +537,6 @@ impl Kafka {
             .partitions
             .lock()
             .map_err(|_| LEADER_NOT_AVAILABLE)?;
-        if let Some(found) = partitions.get(&key) {
-            if found.epoch == epoch && found.term == term && !found.failed() {
-                return Ok(Arc::clone(found));
-            }
-        }
         if partitions.len() >= MAX_SHARE_PARTITIONS && !partitions.contains_key(&key) {
             return Err(LEADER_NOT_AVAILABLE);
         }
@@ -563,6 +618,14 @@ impl Kafka {
                 return Err(code);
             }
         };
+        // Retired or failed state may differ from the log: log nothing from
+        // it. It is being, or will be, rebuilt.
+        if entry.failed() {
+            if keep {
+                state.apply(update);
+            }
+            return Err(LEADER_NOT_AVAILABLE);
+        }
         // Built under another term, this state may be stale: log nothing
         // from it, and rebuild it from the log.
         let stale = entry.term != shard.term();
@@ -593,6 +656,7 @@ impl Kafka {
                 partition,
                 update.start,
                 ranges,
+                entry.term,
             )
             .await;
         let pending = match queued {
@@ -620,9 +684,12 @@ impl Kafka {
                 Ok(response) => Err(response.error_code),
                 Err(err) => Err(write_code(&err)),
             };
-            progress.logged.send_modify(|progress| match outcome {
-                Ok(()) => progress.committed(seq),
-                Err(code) => progress.fail(seq, code),
+            progress.logged.send_modify(|progress| {
+                match outcome {
+                    Ok(()) => progress.committed(seq),
+                    Err(code) => progress.fail(seq, code),
+                }
+                progress.resolved += 1;
             });
         });
         Ok(Some(seq))
@@ -1413,5 +1480,30 @@ mod tests {
         progress.committed(1);
         assert_eq!(progress.outcome(2), Some(Ok(())));
         assert!(progress.ahead.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retired_entry_waits_for_its_queued_updates() -> Result<(), i16> {
+        let entry = Arc::new(Entry::new(SharePartition::new(0), 0, 1));
+        entry.queued.store(2, Ordering::Release);
+        entry.logged.send_modify(|progress| {
+            progress.committed(1);
+            progress.resolved = 1;
+        });
+        assert!(!entry.settled());
+        let waiting = {
+            let entry = Arc::clone(&entry);
+            tokio::spawn(async move { entry.retire().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(entry.failed(), "nothing more is logged from it");
+        assert!(!waiting.is_finished(), "update 2 is still in flight");
+        entry.logged.send_modify(|progress| {
+            progress.committed(2);
+            progress.resolved = 2;
+        });
+        waiting.await.map_err(|_| UNKNOWN_SERVER_ERROR)??;
+        assert!(entry.settled());
+        Ok(())
     }
 }
