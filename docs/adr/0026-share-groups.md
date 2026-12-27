@@ -537,21 +537,39 @@ Step 2, `ShareFetch` and `ShareAcknowledge` handlers, 2026-12-27.
   - It is created by the first fetch, at the offset
     `share.auto.offset.reset` gives through `ListOffsets`. Latest is the
     high watermark, even for `read_committed`, as in Kafka.
-  - A broker that no longer leads the partition answers
+  - A fetch on a broker that doesn't lead the partition answers
     `NOT_LEADER_OR_FOLLOWER`, with the leader and its endpoint, and drops
     the state.
+  - An ack there answers `UNKNOWN_TOPIC_OR_PARTITION`, as Kafka does.
+  - A share-partition records the partition's leader epoch. It is rebuilt
+    when the epoch moves, since another broker may have served the group
+    meanwhile.
 - **Sessions.**
   - Each connection gets a process-unique id.
   - When a connection ends, however it ends, the session it opened last
     ends with it, and that member's records are released.
   - Epoch -1, on either API, ends the session after its acks.
-  - When a group's last session on the broker ends, its share-partitions
-    are dropped.
+  - Share-partitions outlive their sessions, so a group whose last member
+    drops off carries on where it was. Kafka reloads them from its
+    persister instead.
+  - Member ids over Kafka's 36-character limit are refused with
+    `INVALID_REQUEST`, and so are group ids over 255 bytes, which Kafka has
+    no limit for.
+  - Checks run in Kafka's order: a null group, the group ACL, the member
+    id, then a renew-only fetch's fields. Ack batches are validated before
+    the topic.
 - **Fetch.**
   - Acks are applied first, and their results bypass the session filter.
-  - Partitions are fetched in session order, rotated by epoch. Every
-    partition gets an even share of `max_bytes`, and `max_records` is
-    spent in turn.
+  - Partitions are fetched in session order, rotated by epoch.
+    - Every partition gets an even share of `max_bytes`, with the
+      remainder to the first. With fewer bytes than partitions, one byte
+      goes to as many partitions as there are bytes.
+    - Only the first partition with data may go past its share, to return
+      one whole batch.
+    - `max_records` is spent in turn.
+  - One fetch at a time reads a share-partition, as with Kafka's fetch
+    lock, and another fetch skips it. The state lock is never held across a
+    log read, so acks and session ends don't wait for one.
   - Each read goes through the normal fetch path at the share-partition's
     next fetch offset. The records are trimmed to the log batches spanning
     the acquired offsets.
@@ -560,6 +578,9 @@ Step 2, `ShareFetch` and `ShareAcknowledge` handlers, 2026-12-27.
   - A partition at its in-flight cap is left out.
   - A waiting fetch wakes on commits to its partitions, and re-checks
     every 100 ms otherwise.
+  - Partition errors, like an unknown or unauthorized topic, are answered
+    but don't end the wait. A failed log read does, and so does having no
+    valid partition to wait on.
   - Difference from Kafka: Kafka waits until `min_bytes` of log data is
     there and then acquires, while Camus answers as soon as it has
     acquired anything. With clients' default `min_bytes` of 1, the two are
@@ -571,8 +592,11 @@ Step 2, `ShareFetch` and `ShareAcknowledge` handlers, 2026-12-27.
 - **Memory.**
   - At most 2,000 sessions (Kafka's `group.share.max.share.sessions`), of
     at most 10,000 partitions each.
-  - At most 1,000 share-partitions per broker; a new one past that
-    answers `LEADER_NOT_AVAILABLE`, which clients retry.
+  - Each session partition takes 24 bytes, so 480 MB at the extreme.
+  - At most 1,000 share-partitions per broker. At the cap, one whose
+    group has no session here is evicted, losing its position until 2b. If
+    none is idle, a new one answers `LEADER_NOT_AVAILABLE`, which clients
+    retry.
   - Each share-partition holds at most `max_runs` + 6 runs.
 - **Errors** follow section 5:
   - `INVALID_REQUEST` for a missing group or member, or for non-zero
@@ -596,5 +620,9 @@ Step 2, `ShareFetch` and `ShareAcknowledge` handlers, 2026-12-27.
   - epoch checks, and acks refused at epoch 0;
   - a record whose 15 s lock runs out goes to another member with count
     2, and the old holder's ack is refused;
-  - unadvertised with the preview, `UNSUPPORTED_VERSION` without it.
+  - unadvertised with the preview, `UNSUPPORTED_VERSION` without it;
+  - a group that reconnects carries on with nothing skipped;
+  - a fetch with `min_bytes` waits, and answers when a record arrives;
+  - an unknown topic is answered without ending the wait;
+  - on three brokers, a follower names the leader and its endpoint.
 

@@ -25,7 +25,10 @@ use camus_protocol::messages::{
     MetadataRequest, ShareAcknowledgeRequest, ShareFetchRequest, TopicName,
 };
 use camus_protocol::protocol::StrBytes;
-use support::{connect, kafka_addr, produce, recv, send, single, Opts, TOPIC};
+use support::{
+    connect, create_wal_topic, init, kafka_addr, partition_leader, produce, recv, send, single,
+    wait_settled, Node, Opts, TOPIC,
+};
 use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -41,6 +44,8 @@ const INVALID_REQUEST: i16 = 42;
 const INVALID_RECORD_STATE: i16 = 121;
 const SHARE_SESSION_NOT_FOUND: i16 = 122;
 const INVALID_SHARE_SESSION_EPOCH: i16 = 123;
+const NOT_LEADER_OR_FOLLOWER: i16 = 6;
+const UNKNOWN_TOPIC_ID: i16 = 100;
 
 fn preview() -> Opts {
     Opts::default().env("CAMUS_SHARE_FETCH_PREVIEW", "1")
@@ -378,5 +383,166 @@ fn a_record_whose_lock_runs_out_is_delivered_again() -> TestResult {
     // a's lock is gone: its late ack is refused.
     let late = a.acknowledge(topic, &[(0, 0, ACCEPT)]);
     assert_eq!(ack_result(&late), Some(INVALID_RECORD_STATE));
+    Ok(())
+}
+
+/// A group whose only member drops off carries on where it was: the
+/// unacknowledged record and the ones produced since all reach the next
+/// member, none skipped.
+#[test]
+fn a_group_that_reconnects_carries_on_where_it_was() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = single(dir.path(), preview());
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    let mut a = Member::new(&addr, "member-a");
+    assert_eq!(a.fetch(topic, &[], 0).error_code, 0);
+    assert_eq!(produce(&addr, "one").0, 0);
+    assert_eq!(
+        fetch_until(&mut a, topic, Duration::from_secs(10))?,
+        vec![(0, 0, 1)]
+    );
+    drop(a);
+    for value in ["two", "three"] {
+        assert_eq!(produce(&addr, value).0, 0);
+    }
+    // The session-opening fetch already finds them.
+    let mut c = Member::new(&addr, "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(10))?,
+        vec![(0, 0, 2), (1, 2, 1)]
+    );
+    Ok(())
+}
+
+/// A fetch with `min_bytes` waits for data, and answers as soon as a record
+/// arrives.
+#[test]
+fn a_fetch_waits_for_records_and_answers_when_one_arrives() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = single(dir.path(), preview());
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    let mut a = Member::new(&addr, "member-a");
+    assert_eq!(a.fetch(topic, &[], 0).error_code, 0);
+    let started = Instant::now();
+    let producer = {
+        let addr = addr.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            produce(&addr, "late").0
+        })
+    };
+    let response = a.fetch(topic, &[], 5_000);
+    let waited = started.elapsed();
+    assert_eq!(producer.join().map_err(|_| "producer panicked")?, 0);
+    assert_eq!(acquired(&response), vec![(0, 0, 1)]);
+    assert!(
+        waited >= Duration::from_millis(400),
+        "it waited: {waited:?}"
+    );
+    assert!(
+        waited < Duration::from_secs(4),
+        "it answered early: {waited:?}"
+    );
+    Ok(())
+}
+
+/// A partition of an unknown topic in the session is answered with its
+/// error but does not cut the wait short.
+#[test]
+fn an_unknown_topic_does_not_end_the_wait() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = single(dir.path(), preview());
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    let mut stream = connect(&addr);
+    let unknown = Uuid::from_u128(42);
+    let request = ShareFetchRequest::default()
+        .with_group_id(Some(GroupId(StrBytes::from_static_str(GROUP))))
+        .with_member_id(Some(StrBytes::from_static_str("member-a")))
+        .with_share_session_epoch(0)
+        .with_max_wait_ms(1_000)
+        .with_min_bytes(1)
+        .with_max_bytes(1 << 20)
+        .with_max_records(500)
+        .with_topics(vec![
+            FetchTopic::default()
+                .with_topic_id(topic)
+                .with_partitions(vec![FetchPartition::default().with_partition_index(0)]),
+            FetchTopic::default()
+                .with_topic_id(unknown)
+                .with_partitions(vec![FetchPartition::default().with_partition_index(0)]),
+        ]);
+    let started = Instant::now();
+    send(&mut stream, ApiKey::ShareFetch, 1, &request);
+    let response = recv::<ShareFetchResponse>(&mut stream, 1);
+    let waited = started.elapsed();
+    assert_eq!(response.error_code, 0);
+    let code = response
+        .responses
+        .iter()
+        .find(|row| row.topic_id == unknown)
+        .and_then(|row| row.partitions.first())
+        .map(|partition| partition.error_code);
+    assert_eq!(code, Some(UNKNOWN_TOPIC_ID));
+    assert!(
+        waited >= Duration::from_millis(900),
+        "it waited: {waited:?}"
+    );
+    Ok(())
+}
+
+/// A broker that does not lead the partition says which one does.
+#[test]
+fn a_broker_that_does_not_lead_names_the_leader() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let nodes: Vec<Node> = (1..=3)
+        .map(|id| Node::with(id, &root.path().join(format!("node-{id}")), preview()))
+        .collect();
+    init(&nodes, &[1, 2, 3]);
+    let meta = wait_settled(&nodes.iter().collect::<Vec<_>>());
+    let controller = nodes
+        .iter()
+        .find(|node| node.id == meta)
+        .ok_or("no metadata leader")?;
+    create_wal_topic(&kafka_addr(controller));
+    let (leader, leader_addr) = partition_leader(&kafka_addr(&nodes[0]), None);
+    let topic = topic_id(&leader_addr)?;
+    let follower = nodes
+        .iter()
+        .find(|node| node.id != leader)
+        .ok_or("no follower")?;
+    // The follower applies the new topic's metadata on its own time; until
+    // then it would rightly answer UNKNOWN_TOPIC_ID.
+    let known = Instant::now() + Duration::from_secs(10);
+    while topic_id(&kafka_addr(follower))? != topic {
+        if Instant::now() > known {
+            return Err("the follower never learned the topic".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut member = Member::new(&kafka_addr(follower), "member-a");
+    let response = member.fetch(topic, &[], 0);
+    assert_eq!(response.error_code, 0);
+    let partition = response
+        .responses
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .ok_or("no partition")?;
+    assert_eq!(partition.error_code, NOT_LEADER_OR_FOLLOWER);
+    assert_eq!(partition.current_leader.leader_id, leader);
+    assert!(response
+        .node_endpoints
+        .iter()
+        .any(|endpoint| endpoint.node_id.0 == leader));
+    let mut at_leader = Member::new(&leader_addr, "member-a");
+    let served = at_leader.fetch(topic, &[], 0);
+    let code = served
+        .responses
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .map(|partition| partition.error_code);
+    assert_eq!((served.error_code, code), (0, Some(0)));
     Ok(())
 }

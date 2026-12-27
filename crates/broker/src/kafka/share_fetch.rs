@@ -14,13 +14,22 @@
 //! - Lock timeouts are applied whenever a share-partition is touched, and on
 //!   every pass of a waiting fetch, so no record a client can see is past
 //!   its lock.
+//! - One fetch at a time reads a share-partition, as with Kafka's fetch
+//!   lock; another fetch skips it. Its state lock is never held across a
+//!   log read, so acks and session ends do not wait for one.
+//! - A share-partition outlives its sessions, so a group that reconnects
+//!   carries on where it was. It is rebuilt when the partition's leader
+//!   epoch moves, since another broker may have served the group meanwhile.
 //! - Memory: at most [`MAX_SESSIONS`] sessions of at most
-//!   [`MAX_SESSION_PARTITIONS`] partitions, and at most
+//!   [`MAX_SESSION_PARTITIONS`] partitions (24 bytes each, so 480 MB at the
+//!   extreme), with group ids of at most [`MAX_GROUP_ID_BYTES`] and member
+//!   ids of at most [`MAX_MEMBER_ID_CHARS`]; and at most
 //!   [`MAX_SHARE_PARTITIONS`] share-partitions, each capped by
-//!   `camus_share::max_runs`. A group's share-partitions are dropped when
-//!   its last session here closes, or when this broker stops leading them.
+//!   `camus_share::max_runs`. At the cap, one whose group has no session
+//!   here is evicted to make room.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -62,9 +71,14 @@ const OFFSET_OUT_OF_RANGE: i16 = 1;
 pub(super) const MAX_SESSIONS: usize = 2000;
 /// Partitions one session may hold; Kafka has no such cap.
 pub(super) const MAX_SESSION_PARTITIONS: usize = 10_000;
-/// Share-partitions this broker holds at once; Kafka has no such cap. A new
-/// one past it answers `LEADER_NOT_AVAILABLE`, which clients retry.
+/// Share-partitions this broker holds at once; Kafka has no such cap. Past
+/// it, one whose group has no session here makes room; if none does, a new
+/// one answers `LEADER_NOT_AVAILABLE`, which clients retry.
 pub(super) const MAX_SHARE_PARTITIONS: usize = 1_000;
+/// Kafka's member id limit (`KafkaApis.isMemberIdValid`).
+pub(super) const MAX_MEMBER_ID_CHARS: usize = 36;
+/// Group ids Camus keeps; Kafka has no such cap.
+pub(super) const MAX_GROUP_ID_BYTES: usize = 255;
 
 /// The fetch version `fetch_partition` reads as: past preferred read
 /// replicas, which share fetch never uses (it passes no rack anyway).
@@ -80,7 +94,25 @@ type Key = (String, Uuid, i32);
 /// A partition's ack result: its code and, when this broker does not lead
 /// it, `(leader id, leader epoch)`.
 type AckOutcome = (camus_share::Partition, i16, Option<(i32, i32)>);
-type Shared = Arc<tokio::sync::Mutex<SharePartition>>;
+type Shared = Arc<Entry>;
+
+/// One share-partition with its fetch lock.
+pub(super) struct Entry {
+    state: tokio::sync::Mutex<SharePartition>,
+    /// Held by the one fetch reading this share-partition.
+    fetching: AtomicBool,
+    /// The partition's leader epoch when this was built.
+    epoch: i32,
+}
+
+/// Releases a share-partition's fetch lock when dropped.
+struct FetchLock<'a>(&'a AtomicBool);
+
+impl Drop for FetchLock<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Share sessions and share-partitions on this broker.
 pub(super) struct ShareState {
@@ -106,9 +138,34 @@ impl ShareState {
         }
     }
 
-    fn drop_group(&self, group: &str) {
+    /// At the cap, drop one share-partition whose group has no session
+    /// here. Whether any does is read without holding both locks at once.
+    fn make_room(&self) {
+        let groups: Vec<String> = match self.partitions.lock() {
+            Ok(partitions) if partitions.len() >= MAX_SHARE_PARTITIONS => {
+                let mut groups: Vec<String> =
+                    partitions.keys().map(|(group, ..)| group.clone()).collect();
+                groups.sort_unstable();
+                groups.dedup();
+                groups
+            }
+            _ => return,
+        };
+        let idle = match self.sessions.lock() {
+            Ok(sessions) => groups.into_iter().find(|group| !sessions.has_group(group)),
+            Err(_) => None,
+        };
+        let Some(idle) = idle else {
+            return;
+        };
         if let Ok(mut partitions) = self.partitions.lock() {
-            partitions.retain(|(owner, ..), _| owner != group);
+            let evict = partitions
+                .keys()
+                .find(|(group, ..)| *group == idle)
+                .cloned();
+            if let Some(evict) = evict {
+                partitions.remove(&evict);
+            }
         }
     }
 }
@@ -124,6 +181,18 @@ struct GroupShare {
 struct Fetched {
     row: PartitionData,
     records: usize,
+    /// The log read failed, which ends a waiting fetch (section 5.3).
+    read_failed: bool,
+}
+
+impl Fetched {
+    fn empty(row: PartitionData) -> Self {
+        Self {
+            row,
+            records: 0,
+            read_failed: false,
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -135,6 +204,16 @@ fn now_ms() -> i64 {
 
 fn lock_ms(limits: &Limits) -> i32 {
     i32::try_from(limits.lock.as_millis()).unwrap_or(i32::MAX)
+}
+
+/// The member id, if Kafka would take it (`KafkaApis.isMemberIdValid`:
+/// set, at most 36 characters), and the group id within Camus' cap.
+fn valid_ids(group: &str, member: Option<&StrBytes>) -> Option<String> {
+    let member = member?.to_string();
+    let fits = !member.is_empty()
+        && member.chars().count() <= MAX_MEMBER_ID_CHARS
+        && group.len() <= MAX_GROUP_ID_BYTES;
+    fits.then_some(member)
 }
 
 /// The fetched bytes trimmed to the log batches spanning the acquired
@@ -249,8 +328,13 @@ impl Kafka {
         settings: &GroupShare,
     ) -> Result<Shared, i16> {
         let key: Key = (group.to_string(), topic_id, partition);
+        let epoch = self.partition_epoch(topic, partition);
         if let Some(found) = self.share.get(&key) {
-            return Ok(found);
+            if found.epoch == epoch {
+                return Ok(found);
+            }
+            // The leader moved since: rebuild from the current log.
+            self.share.drop_key(&key);
         }
         let timestamp = match settings.reset {
             OffsetReset::Earliest => -2,
@@ -267,18 +351,25 @@ impl Kafka {
         if row.error_code != 0 {
             return Err(row.error_code);
         }
+        self.share.make_room();
         let mut partitions = self
             .share
             .partitions
             .lock()
             .map_err(|_| LEADER_NOT_AVAILABLE)?;
         if let Some(found) = partitions.get(&key) {
-            return Ok(Arc::clone(found));
+            if found.epoch == epoch {
+                return Ok(Arc::clone(found));
+            }
         }
-        if partitions.len() >= MAX_SHARE_PARTITIONS {
+        if partitions.len() >= MAX_SHARE_PARTITIONS && !partitions.contains_key(&key) {
             return Err(LEADER_NOT_AVAILABLE);
         }
-        let created: Shared = Arc::new(tokio::sync::Mutex::new(SharePartition::new(row.offset)));
+        let created: Shared = Arc::new(Entry {
+            state: tokio::sync::Mutex::new(SharePartition::new(row.offset)),
+            fetching: AtomicBool::new(false),
+            epoch,
+        });
         partitions.insert(key, Arc::clone(&created));
         Ok(created)
     }
@@ -298,26 +389,27 @@ impl Kafka {
         settings: &GroupShare,
         caller: &Caller,
     ) -> Result<(), (i16, Option<(i32, i32)>)> {
+        // KafkaApis checks the batches before the topic (section 2.3).
+        validate_acks(acks, max_type, is_renew_ack).map_err(|code| (code, None))?;
         let topic = self
             .share_topic(&topic_id, partition, caller)
             .map_err(|code| (code, None))?;
         if acks.is_empty() {
             return Ok(());
         }
-        validate_acks(acks, max_type, is_renew_ack).map_err(|code| (code, None))?;
+        let key: Key = (group.to_string(), topic_id, partition);
+        // Acks never create a share-partition, and one this broker does not
+        // lead, or built under an older leader epoch, is not there: Kafka
+        // answers UNKNOWN_TOPIC_OR_PARTITION (section 2.3).
         if !self.owns_share_partition(&topic, partition) {
-            self.share
-                .drop_key(&(group.to_string(), topic_id, partition));
-            return Err((
-                NOT_LEADER_OR_FOLLOWER,
-                Some(self.share_leader(&topic, partition)),
-            ));
-        }
-        // Acks never create a share-partition.
-        let Some(shared) = self.share.get(&(group.to_string(), topic_id, partition)) else {
+            self.share.drop_key(&key);
             return Err((UNKNOWN_TOPIC_OR_PARTITION, None));
+        }
+        let shared = match self.share.get(&key) {
+            Some(shared) if shared.epoch == self.partition_epoch(&topic, partition) => shared,
+            _ => return Err((UNKNOWN_TOPIC_OR_PARTITION, None)),
         };
-        let mut state = shared.lock().await;
+        let mut state = shared.state.lock().await;
         let now = Instant::now();
         if let Some(expired) = state.expire(&settings.limits, now) {
             state.apply(expired);
@@ -344,6 +436,7 @@ impl Kafka {
         max_bytes: i32,
         mode: AcquireMode,
         batch_size: usize,
+        may_exceed: bool,
     ) -> Option<Fetched> {
         let mut row = PartitionData::default();
         row.partition_index = partition;
@@ -355,7 +448,7 @@ impl Kafka {
             row.current_leader = LeaderIdAndEpoch::default()
                 .with_leader_id(leader_id)
                 .with_leader_epoch(leader_epoch);
-            return Some(Fetched { row, records: 0 });
+            return Some(Fetched::empty(row));
         }
         let shared = match self
             .share_partition(group, topic, topic_id, partition, settings)
@@ -364,23 +457,31 @@ impl Kafka {
             Ok(shared) => shared,
             Err(code) => {
                 row.error_code = code;
-                return Some(Fetched { row, records: 0 });
+                return Some(Fetched::empty(row));
             }
         };
-        let mut state = shared.lock().await;
-        let now = Instant::now();
-        if let Some(expired) = state.expire(&settings.limits, now) {
-            state.apply(expired);
-        }
-        if !state.can_acquire(&settings.limits) {
+        // Another fetch is reading this share-partition: skip it, as
+        // Kafka's fetch lock does (section 5.3).
+        if shared.fetching.swap(true, Ordering::AcqRel) {
             return None;
         }
+        let _reading = FetchLock(&shared.fetching);
+        let from = {
+            let mut state = shared.state.lock().await;
+            if let Some(expired) = state.expire(&settings.limits, Instant::now()) {
+                state.apply(expired);
+            }
+            if !state.can_acquire(&settings.limits) {
+                return None;
+            }
+            state.next_fetch_offset()
+        };
         let read = self
             .fetch_partition(
                 Some(topic),
                 partition,
                 -1,
-                state.next_fetch_offset(),
+                from,
                 max_bytes,
                 settings.isolation,
                 "",
@@ -390,19 +491,32 @@ impl Kafka {
         if read.error_code == OFFSET_OUT_OF_RANGE {
             // The log was trimmed past the start: move it, return nothing
             // this time (section 3.5).
-            state.reset_start(read.log_start_offset);
-            return Some(Fetched { row, records: 0 });
+            shared.state.lock().await.reset_start(read.log_start_offset);
+            return Some(Fetched::empty(row));
         }
         if read.error_code != 0 {
             row.error_code = read.error_code;
-            return Some(Fetched { row, records: 0 });
+            return Some(Fetched {
+                row,
+                records: 0,
+                read_failed: true,
+            });
         }
         let Some(records) = read.records.filter(|records| !records.is_empty()) else {
-            return Some(Fetched { row, records: 0 });
+            return Some(Fetched::empty(row));
         };
+        // Only the first partition with data may go past its share of
+        // `max_bytes`, to return one whole batch (section 5.2).
+        if !may_exceed && records.len() > usize::try_from(max_bytes).unwrap_or(0) {
+            return Some(Fetched::empty(row));
+        }
         let Ok(infos) = batch::inspect(&records, MAX_FRAME) else {
             row.error_code = CORRUPT_MESSAGE;
-            return Some(Fetched { row, records: 0 });
+            return Some(Fetched {
+                row,
+                records: 0,
+                read_failed: true,
+            });
         };
         let batches: Vec<LogBatch> = infos
             .iter()
@@ -411,6 +525,7 @@ impl Kafka {
                 last: info.last_offset,
             })
             .collect();
+        let mut state = shared.state.lock().await;
         let acquired = state.acquire(
             member,
             &batches,
@@ -420,8 +535,9 @@ impl Kafka {
             &settings.limits,
             Instant::now(),
         );
+        drop(state);
         let (Some(first), Some(last)) = (acquired.first(), acquired.last()) else {
-            return Some(Fetched { row, records: 0 });
+            return Some(Fetched::empty(row));
         };
         row.records = slice_records(&records, &infos, first.first, last.last);
         let count = acquired
@@ -440,30 +556,23 @@ impl Kafka {
         Some(Fetched {
             row,
             records: count,
+            read_failed: false,
         })
     }
 
-    /// Return `member`'s records on `partitions` as its session ends, and
-    /// drop the group's share-partitions when it was the group's last
-    /// session here (sections 1.5, 1.6, 3.10).
-    async fn share_release(
-        &self,
-        key: &SessionKey,
-        partitions: Vec<camus_share::Partition>,
-        group_empty: bool,
-    ) {
+    /// Return `member`'s records on `partitions` as its session ends
+    /// (sections 1.6, 3.10). The share-partitions stay, so the group carries
+    /// on where it was; Kafka reloads them from its persister instead.
+    async fn share_release(&self, key: &SessionKey, partitions: Vec<camus_share::Partition>) {
         let settings = self.group_share(&key.group);
         for (topic_id, partition) in partitions {
             let Some(shared) = self.share.get(&(key.group.clone(), topic_id, partition)) else {
                 continue;
             };
-            let mut state = shared.lock().await;
+            let mut state = shared.state.lock().await;
             if let Some(update) = state.release_member(&key.member, &settings.limits) {
                 state.apply(update);
             }
-        }
-        if group_empty {
-            self.share.drop_group(&key.group);
         }
     }
 
@@ -475,8 +584,8 @@ impl Kafka {
             .lock()
             .ok()
             .and_then(|mut sessions| sessions.disconnect(connection));
-        if let Some((key, partitions, empty)) = ended {
-            self.share_release(&key, partitions, empty).await;
+        if let Some((key, partitions, _)) = ended {
+            self.share_release(&key, partitions).await;
         }
     }
 
@@ -496,19 +605,17 @@ impl Kafka {
             response.error_code = code;
             frame_of(version, header.correlation_id, &response)
         };
-        let group = request
-            .group_id
-            .as_ref()
-            .map(|id| id.0.to_string())
-            .unwrap_or_default();
-        let member = request
-            .member_id
-            .as_ref()
-            .map(|id| id.to_string())
-            .unwrap_or_default();
-        if group.is_empty() || member.is_empty() {
+        // KafkaApis' order: a null group, the group ACL, the member id, then
+        // a renew-only fetch's fields (section 5.6).
+        let Some(group) = request.group_id.as_ref().map(|id| id.0.to_string()) else {
             return refuse(INVALID_REQUEST);
+        };
+        if !self.allows(caller, auth::GROUP, &group, auth::READ) {
+            return refuse(GROUP_AUTHORIZATION_FAILED);
         }
+        let Some(member) = valid_ids(&group, request.member_id.as_ref()) else {
+            return refuse(INVALID_REQUEST);
+        };
         // A renew-only fetch fetches nothing (section 2.6).
         if request.is_renew_ack
             && (request.max_bytes != 0
@@ -517,9 +624,6 @@ impl Kafka {
                 || request.max_wait_ms != 0)
         {
             return refuse(INVALID_REQUEST);
-        }
-        if !self.allows(caller, auth::GROUP, &group, auth::READ) {
-            return refuse(GROUP_AUTHORIZATION_FAILED);
         }
         let key = SessionKey {
             group: group.clone(),
@@ -643,12 +747,10 @@ impl Kafka {
             fetched = Vec::new();
             let mut budget = usize::try_from(request.max_records.max(0)).unwrap_or(0);
             let mut acquired_bytes = 0usize;
-            let mut failed = false;
-            let share = if to_fetch.is_empty() {
-                0
-            } else {
-                max_bytes / i32::try_from(to_fetch.len()).unwrap_or(i32::MAX).max(1)
-            };
+            let mut read_failed = false;
+            let mut valid = 0usize;
+            let count = i32::try_from(to_fetch.len()).unwrap_or(i32::MAX).max(1);
+            let share = max_bytes / count;
             for (index, (topic_id, partition)) in to_fetch.iter().enumerate() {
                 let topic = match self.share_topic(topic_id, *partition, caller) {
                     Ok(topic) => topic,
@@ -657,7 +759,6 @@ impl Kafka {
                         row.partition_index = *partition;
                         row.error_code = code;
                         fetched.push(((*topic_id, *partition), row));
-                        failed = true;
                         continue;
                     }
                 };
@@ -665,12 +766,20 @@ impl Kafka {
                 if budget == 0 {
                     continue;
                 }
-                // The remainder goes to the first partition (section 5.2).
-                let bytes = if index == 0 {
-                    share + (max_bytes - share * i32::try_from(to_fetch.len()).unwrap_or(1))
+                // An even share each, the remainder to the first; with fewer
+                // bytes than partitions, one byte to as many as there are
+                // bytes (section 5.2).
+                let index = i32::try_from(index).unwrap_or(i32::MAX);
+                let bytes = if share == 0 {
+                    i32::from(index < max_bytes)
+                } else if index == 0 {
+                    share + (max_bytes - share * count)
                 } else {
                     share
                 };
+                if bytes == 0 {
+                    continue;
+                }
                 let Some(result) = self
                     .share_fetch_partition(
                         &group,
@@ -680,12 +789,14 @@ impl Kafka {
                         *partition,
                         &settings,
                         budget,
-                        bytes.max(1),
+                        bytes,
                         mode,
                         batch_size,
+                        acquired_bytes == 0,
                     )
                     .await
                 else {
+                    valid += 1;
                     continue;
                 };
                 budget = budget.saturating_sub(result.records);
@@ -694,13 +805,19 @@ impl Kafka {
                     .records
                     .as_ref()
                     .map_or(0, |records| records.len());
-                failed |= result.row.error_code != 0;
+                read_failed |= result.read_failed;
+                if result.row.error_code == 0 {
+                    valid += 1;
+                }
                 fetched.push(((*topic_id, *partition), result.row));
             }
-            let done = failed
+            // Erroneous partitions do not end the wait, a failed log read
+            // does, and so does having nothing valid to wait on
+            // (sections 5.3, 5.4).
+            let done = read_failed
                 || acquired_bytes > 0
                 || min_bytes == 0
-                || to_fetch.is_empty()
+                || valid == 0
                 || Instant::now() >= deadline;
             if done {
                 break;
@@ -805,8 +922,8 @@ impl Kafka {
                 .lock()
                 .ok()
                 .and_then(|mut sessions| sessions.release(&key));
-            if let Some((partitions, empty)) = ended {
-                self.share_release(&key, partitions, empty).await;
+            if let Some((partitions, _)) = ended {
+                self.share_release(&key, partitions).await;
             }
         }
         let shared: Vec<Bytes> = response
@@ -834,22 +951,15 @@ impl Kafka {
             response.error_code = code;
             frame_of(version, header.correlation_id, &response)
         };
-        let group = request
-            .group_id
-            .as_ref()
-            .map(|id| id.0.to_string())
-            .unwrap_or_default();
-        let member = request
-            .member_id
-            .as_ref()
-            .map(|id| id.to_string())
-            .unwrap_or_default();
-        if group.is_empty() || member.is_empty() {
+        let Some(group) = request.group_id.as_ref().map(|id| id.0.to_string()) else {
             return refuse(INVALID_REQUEST);
-        }
+        };
         if !self.allows(caller, auth::GROUP, &group, auth::READ) {
             return refuse(GROUP_AUTHORIZATION_FAILED);
         }
+        let Some(member) = valid_ids(&group, request.member_id.as_ref()) else {
+            return refuse(INVALID_REQUEST);
+        };
         let key = SessionKey {
             group: group.clone(),
             member: member.clone(),
@@ -933,8 +1043,8 @@ impl Kafka {
                 .lock()
                 .ok()
                 .and_then(|mut sessions| sessions.release(&key));
-            if let Some((partitions, empty)) = ended {
-                self.share_release(&key, partitions, empty).await;
+            if let Some((partitions, _)) = ended {
+                self.share_release(&key, partitions).await;
             }
         }
         frame_of(version, header.correlation_id, &response)
