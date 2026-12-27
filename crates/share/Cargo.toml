@@ -1,0 +1,10 @@
+[package]
+name = "camus-share"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "KIP-932 share-partition state machine and share sessions (ADR 0026). Pure: no I/O."
+
+[dependencies]
+uuid = "1"

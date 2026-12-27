@@ -9,6 +9,7 @@ members = [
     "crates/wal",
     "crates/uploader",
     "crates/coordinator",
+    "crates/share",
     "crates/compactor",
     "crates/cli",
     "crates/engine-bench",
