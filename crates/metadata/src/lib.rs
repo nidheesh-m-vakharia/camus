@@ -11,6 +11,7 @@ mod acl;
 mod admin;
 mod catalog;
 pub mod config;
+pub mod group_config;
 pub mod groups;
 mod machine;
 pub mod mirror;
@@ -24,6 +25,7 @@ pub use acl::{
     allows as acl_allows, describe as acl_describe, Binding as AclBinding, Compiled as AclSet,
     Filter as AclFilter,
 };
+pub use admin::GROUP_RESOURCE as GROUP_CONFIG_RESOURCE;
 pub use admin::{ConfigChange, ConfigEdit, Item, OffsetDrop, PartitionIncrease, RecordCut};
 pub use catalog::{
     extent_key, extent_range, extents_after, frontier_key, parse_partition, parse_topic,
@@ -458,6 +460,15 @@ pub enum Command {
         stamps: Vec<catalog::ExtentStamp>,
         /// The term the stamps were taken in.
         term: u64,
+    },
+    /// Set group configs (ADR 0026): `AlterConfigs` and
+    /// `IncrementalAlterConfigs` on group resources. Its own variant, so a
+    /// member on an older release fails to decode it rather than skip it
+    /// and keep a different state. Sent only once every metadata member has
+    /// said it applies group configs.
+    AlterGroupConfigs {
+        /// One entry per group, each with resource type 32.
+        changes: Vec<admin::ConfigChange>,
     },
 }
 
@@ -1024,6 +1035,10 @@ mod command_tests {
             term: 0,
         };
         assert_eq!(first(&termed)?, 42);
+        let group_configs = Command::AlterGroupConfigs {
+            changes: Vec::new(),
+        };
+        assert_eq!(first(&group_configs)?, 43);
         Ok(())
     }
 }

@@ -679,6 +679,9 @@ fn apply_command(
             Command::AlterConfigs { changes } => {
                 admin::alter_configs(&read, &changes).and_then(admin::outcome)
             }
+            Command::AlterGroupConfigs { changes } => {
+                admin::group_configs(&read, &changes).and_then(admin::outcome)
+            }
             Command::DeleteRecords { cuts } => {
                 admin::delete_records(&read, &scan, &cuts).and_then(admin::outcome)
             }

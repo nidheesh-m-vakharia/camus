@@ -67,9 +67,10 @@ pub struct ConfigEdit {
 /// Config edits for one resource.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigChange {
-    /// Resource type. Only topic (`2`) is applied.
+    /// Resource type: topic (`2`) in `AlterConfigs`, group (`32`) in
+    /// `AlterGroupConfigs` (ADR 0026).
     pub resource_type: i8,
-    /// Topic name when `resource_type` is 2.
+    /// Topic name for a topic, group id for a group.
     pub name: String,
     /// Check and do not write.
     pub validate_only: bool,
@@ -206,6 +207,65 @@ pub fn create_partitions(
 }
 
 /// Apply or check topic config edits.
+/// Kafka's group config resource type.
+pub const GROUP_RESOURCE: i8 = 32;
+
+/// `AlterGroupConfigs`: each group's config edits, all or none per group.
+/// A change for another resource type is refused.
+pub fn group_configs(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    changes: &[ConfigChange],
+) -> Result<Done, String> {
+    let mut put = Vec::new();
+    let mut items = Vec::with_capacity(changes.len());
+    for change in changes {
+        if change.resource_type != GROUP_RESOURCE {
+            items.push(Item {
+                code: INVALID_REQUEST,
+                low: 0,
+            });
+            continue;
+        }
+        items.push(alter_group_configs(get, change, &mut put)?);
+    }
+    Ok(Done {
+        put,
+        del: Vec::new(),
+        items,
+    })
+}
+
+/// Apply one group's config edits, all or none.
+fn alter_group_configs(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    change: &ConfigChange,
+    put: &mut Vec<(String, String)>,
+) -> Result<Item, String> {
+    if change.name.is_empty() {
+        return Ok(Item {
+            code: INVALID_REQUEST,
+            low: 0,
+        });
+    }
+    let key = crate::group_config::key(&change.name);
+    let overrides = crate::group_config::parse(get(&key)?.as_deref())?;
+    match crate::group_config::apply(&overrides, &change.edits, change.replace) {
+        Ok(next) => {
+            if !change.validate_only {
+                put.push((
+                    key,
+                    serde_json::to_string(&next).map_err(|err| err.to_string())?,
+                ));
+            }
+            Ok(Item { code: 0, low: 0 })
+        }
+        Err(rejected) => Ok(Item {
+            code: rejected.code,
+            low: 0,
+        }),
+    }
+}
+
 pub fn alter_configs(
     get: &dyn Fn(&str) -> Result<Option<String>, String>,
     changes: &[ConfigChange],

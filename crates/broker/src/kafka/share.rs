@@ -58,7 +58,22 @@ impl Kafka {
                 .map(|id| id.to_string())
                 .unwrap_or_default(),
             client_host: format!("/{}", caller.host),
+            session_timeout_ms: None,
+            heartbeat_interval_ms: None,
         };
+        let mut heartbeat = heartbeat;
+        // The group's own share.session.timeout.ms and
+        // share.heartbeat.interval.ms, when it sets them (ADR 0026).
+        if let Ok(Some(raw)) = self
+            .node
+            .read_local(&camus_metadata::group_config::key(&heartbeat.group))
+        {
+            if let Ok(overrides) = camus_metadata::group_config::parse(Some(&raw)) {
+                let int = |name: &str| overrides.get(name).and_then(|value| value.parse().ok());
+                heartbeat.session_timeout_ms = int("share.session.timeout.ms");
+                heartbeat.heartbeat_interval_ms = int("share.heartbeat.interval.ms");
+            }
+        }
         // Kafka needs READ on the group and DESCRIBE on each named topic.
         let denied = heartbeat.subscribed_topics.as_ref().is_some_and(|names| {
             names

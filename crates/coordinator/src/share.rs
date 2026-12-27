@@ -33,6 +33,12 @@ pub struct ShareHeartbeat {
     pub client_id: String,
     /// `/<ip>` of the client, as Kafka reports it.
     pub client_host: String,
+    /// The group's `share.session.timeout.ms`, when it overrides the
+    /// broker default.
+    pub session_timeout_ms: Option<i32>,
+    /// The group's `share.heartbeat.interval.ms`, when it overrides the
+    /// broker default.
+    pub heartbeat_interval_ms: Option<i32>,
 }
 
 /// A `ShareGroupHeartbeat` response.
@@ -73,7 +79,12 @@ pub(super) fn apply(
     if request.rack_id.as_deref() == Some("") {
         return fail(codes::INVALID_REQUEST);
     }
-    let interval = millis(config.share_heartbeat_interval);
+    let interval = request
+        .heartbeat_interval_ms
+        .unwrap_or_else(|| millis(config.share_heartbeat_interval));
+    let session = request
+        .session_timeout_ms
+        .unwrap_or_else(|| millis(config.share_session_timeout));
     let exists = groups.contains_key(&request.group);
     if let Some(group) = groups.get(&request.group) {
         // Any group of another kind, even an empty one or one that only
@@ -156,7 +167,7 @@ pub(super) fn apply(
                     group_instance_id: None,
                     client_id: request.client_id.clone(),
                     client_host: request.client_host.clone(),
-                    session_timeout_ms: millis(config.share_session_timeout),
+                    session_timeout_ms: session,
                     rebalance_timeout_ms: 0,
                     subscription: Vec::new(),
                     assignment: Vec::new(),
@@ -185,6 +196,8 @@ pub(super) fn apply(
         return fail(codes::UNKNOWN_MEMBER_ID);
     };
     member.last_seen = now;
+    // A changed group config applies from this heartbeat on.
+    member.record.session_timeout_ms = session;
     if let Some(subscribed) = &request.subscribed_topics {
         let mut subscribed = subscribed.clone();
         subscribed.sort();
@@ -430,6 +443,8 @@ mod tests {
             subscribed_topics: topics.map(|names| names.iter().map(|n| n.to_string()).collect()),
             client_id: "client".into(),
             client_host: "/127.0.0.1".into(),
+            session_timeout_ms: None,
+            heartbeat_interval_ms: None,
         }
     }
 
@@ -668,6 +683,28 @@ mod tests {
             codes::INVALID_REQUEST,
             "an empty rack id"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_groups_session_and_heartbeat_settings_are_used() -> TestResult {
+        let c = Coordinator::new(Arc::new(Saves::default()), Config::default());
+        let now = Instant::now();
+        let jobs = [topic("jobs", 1)];
+        let mut request = beat("a", 0, Some(&["jobs"]));
+        request.session_timeout_ms = Some(50_000);
+        request.heartbeat_interval_ms = Some(9_000);
+        let joined = c.share_heartbeat(request, &jobs, now).await;
+        assert_eq!((joined.error, joined.heartbeat_interval_ms), (0, 9_000));
+        // Past the 45-second default, within the group's 50 seconds.
+        c.tick(now + Duration::from_secs(46));
+        tokio::task::yield_now().await;
+        let described = c.describe_share("workers").ok_or("no share group")?;
+        assert_eq!(described.members.len(), 1, "still within its session");
+        c.tick(now + Duration::from_secs(51));
+        tokio::task::yield_now().await;
+        let described = c.describe_share("workers").ok_or("no share group")?;
+        assert!(described.members.is_empty(), "expired after 50 seconds");
         Ok(())
     }
 }

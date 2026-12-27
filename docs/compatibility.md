@@ -147,6 +147,22 @@ consumer finds its coordinator with key type 0; key type 2 still answers
 `INVALID_REQUEST`, as Camus has no share coordinator. `ShareFetch`,
 `ShareAcknowledge`, and the share offset APIs are not served yet, so a
 share consumer joins and is described, but reads nothing.
+Group configs (`DescribeConfigs`, `IncrementalAlterConfigs`, and
+`AlterConfigs` on a group resource) cover the share configs Camus honors:
+`share.auto.offset.reset`, `share.delivery.count.limit`,
+`share.heartbeat.interval.ms`, `share.isolation.level`,
+`share.partition.max.record.locks`, `share.record.lock.duration.ms`,
+`share.renew.acknowledge.enable`, and `share.session.timeout.ms`, with
+Kafka's defaults and broker bounds. Values are trimmed and stored
+canonically, as Kafka's `ConfigDef` does. Kafka's other group configs, for
+consumer and streams groups, `share.assignment.interval.ms`, and the
+share-group dead-letter queue (`errors.deadletterqueue.*`, KIP-1191), are
+refused with `INVALID_CONFIG`; a delete of one succeeds and changes
+nothing, as in Kafka. `DescribeConfigs` lists only the share configs above,
+and with `include_synonyms` gives one synonym under the group config's
+own name, where Kafka also lists the `group.share.*` broker setting. Until every metadata
+broker applies group configs, a group config change answers
+`INVALID_REQUEST`.
 `ConsumerGroupHeartbeat` (KIP-848) versions 0–1 are implemented. The
 broker's default assignor is `uniform`, sticky like Kafka's `UniformAssignor`
 (members keep their partitions up to a fair share and only the rest move),

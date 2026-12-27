@@ -329,3 +329,67 @@ Step 1, 2026-12-03: membership and admin.
     expire and it is `Empty`.
   - The Java client did not need `share.version` in `ApiVersions` to
     join. Step 2 rechecks this for fetching.
+
+Step 2, group configs, 2026-12-26.
+
+- `IncrementalAlterConfigs` and `AlterConfigs` on a group resource (type
+  32) set a group's share configs. `DescribeConfigs` reports them: an
+  override as source 8 (group config), and otherwise Kafka's default as
+  source 5.
+- The configs, defaults and bounds are Kafka 4.4.0's, from `GroupConfig`
+  and its broker defaults:
+  - `share.record.lock.duration.ms`: 30 s, within 15–60 s;
+  - `share.delivery.count.limit`: 5, within 2–10;
+  - `share.partition.max.record.locks`: 2,000, within 100–4,000;
+  - `share.session.timeout.ms`: 45 s, within 45–60 s;
+  - `share.heartbeat.interval.ms`: 5 s, within 5–15 s;
+  - `share.isolation.level`: `read_uncommitted` or `read_committed`;
+  - `share.renew.acknowledge.enable`: `true`;
+  - `share.auto.offset.reset`: `latest`; also `earliest`, or
+    `by_duration:` with a non-negative Java `Duration`, parsed as Kafka
+    does.
+- Values are trimmed before they are checked, and stored canonically:
+  integers re-rendered and booleans in lower case. That is what Kafka's
+  `ConfigDef` parses, so `" 50000"` is stored and used as `50000`.
+- An edit outside the bounds, or a name Camus does not honor, is refused
+  with `INVALID_CONFIG`, and nothing in that request changes. The names
+  Camus does not honor are:
+  - Kafka's consumer and streams group configs;
+  - `share.assignment.interval.ms`;
+  - the dead-letter configs.
+
+  Deleting one succeeds and changes nothing, since Kafka checks only what
+  remains after a delete.
+- Overrides are one JSON map per group, at `group-config/{group}`.
+  - They are written by their own command, `AlterGroupConfigs` (log
+    position 43). `AlterConfigs` still refuses resource type 32, as every
+    release did. A member on an older release then fails to decode the
+    entry and stops. It does not skip it and silently hold a different
+    state, which a rollback or a log replay could otherwise cause.
+  - A change is sent only once every metadata member has written
+    `capability/applies-group-configs/{node}`. Until then, a group config
+    change answers `INVALID_REQUEST`.
+- Share heartbeats take the group's `share.session.timeout.ms` and
+  `share.heartbeat.interval.ms`, and a change applies from a member's
+  next heartbeat. The fetch configs are used by the share fetch handlers.
+- Tests:
+  - Metadata:
+    - Kafka's bounds are enforced;
+    - an unsupported name, a dead-letter config, or a list operation is
+      refused and changes nothing;
+    - delete and legacy replace return defaults;
+    - values are trimmed and stored canonically;
+    - deleting an unsupported name succeeds and changes nothing;
+    - `share.auto.offset.reset` parses as Kafka does, `by_duration`
+      included.
+  - Coordinator: a group's session timeout and heartbeat interval are
+    used.
+  - Broker, `it group_configs::`:
+    - set and describe, with sources 8 and 5;
+    - out-of-range and dead-letter edits are refused with their message,
+      and change nothing;
+    - delete returns the default;
+    - with a member that has not written the capability key, a change
+      answers `INVALID_REQUEST` and stores nothing.
+  - Log position 43 is pinned.
+
