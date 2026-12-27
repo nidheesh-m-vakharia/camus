@@ -10,6 +10,7 @@ pub mod clock;
 pub mod codec;
 pub mod layout;
 pub mod quic;
+pub mod read;
 mod segment;
 mod store;
 mod submit;

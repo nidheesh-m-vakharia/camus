@@ -626,11 +626,11 @@ async fn read_loop(
         while let Ok(next) = queue.try_recv() {
             waiting.push(next);
         }
-        let result = raft
-            .ensure_linearizable()
-            .await
-            .map(|_| ())
-            .map_err(|err| err.to_string());
+        let result =
+            camus_raft::read::ensure_linearizable(&raft, camus_raft::read::read_patience())
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string());
         for waiter in waiting {
             let _ = waiter.send(result.clone());
         }
@@ -656,6 +656,7 @@ impl MetadataNode {
     ) -> anyhow::Result<Self> {
         let factory = network::InProcFactory {
             group: group.to_string(),
+            node_id,
             router,
         };
         Self::start(node_id, dir, factory).await
