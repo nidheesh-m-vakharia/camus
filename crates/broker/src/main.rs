@@ -446,6 +446,9 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
          # HELP camus_share_logging_shards WAL shards logging share updates: every member reads them (ADR 0026, step 2b).\n\
          # TYPE camus_share_logging_shards gauge\n\
          camus_share_logging_shards {}\n\
+         # HELP camus_share_metadata_logging 1 while every metadata member applies share updates, so r2 topics' share state is logged (ADR 0026, step 2b).\n\
+         # TYPE camus_share_metadata_logging gauge\n\
+         camus_share_metadata_logging {}\n\
          # HELP camus_stamped_objects 1 while every broker reads stamped objects, so uploads write footer v2 and extent stamps.\n\
          # TYPE camus_stamped_objects gauge\n\
          camus_stamped_objects {}\n\
@@ -518,6 +521,7 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
         kafka::META_SNAPSHOT_AT_MS.load(Relaxed),
         STAMPING_SHARDS.load(Relaxed),
         SHARE_LOGGING_SHARDS.load(Relaxed),
+        u64::from(kafka::SHARE_META_LOG.load(Relaxed)),
         u64::from(kafka::STAMPED_OBJECTS.load(Relaxed)),
         camus_wal::STAMPED_BATCHES.load(Relaxed),
         camus_wal::UNSTAMPED_BATCHES.load(Relaxed),
@@ -948,6 +952,13 @@ fn logs_share_updates_key(node: NodeId) -> String {
     format!("capability/logs-share-updates/{node}")
 }
 
+/// This broker applies the metadata `ShareUpdate` command (ADR 0026, step
+/// 2b), which logs `r2` topics' share state. Sent only once every metadata
+/// member has said so.
+fn applies_share_updates_key(node: NodeId) -> String {
+    format!("capability/applies-share-updates/{node}")
+}
+
 /// Metadata key a broker writes once it reads WAL `StampedTermAppends` and
 /// applies metadata `StampExtentsAt` (ADR 0018, phase 3).
 fn reads_stamp_terms_key(node: NodeId) -> String {
@@ -1001,6 +1012,7 @@ async fn gate_stamps(admin: Arc<Admin>) {
         serves_share_groups_key(admin.node_id),
         applies_group_configs_key(admin.node_id),
         logs_share_updates_key(admin.node_id),
+        applies_share_updates_key(admin.node_id),
     ];
     let clock_on = admin.settings.is_true("clock.stamps");
     let has = |key: String| admin.node.read_local(&key).ok().flatten().is_some();
@@ -1061,6 +1073,11 @@ async fn gate_stamps(admin: Arc<Admin>) {
                 .iter()
                 .all(|member| has(applies_group_configs_key(*member)));
         kafka::GROUP_CONFIGS.store(group_configs, std::sync::atomic::Ordering::Release);
+        let share_meta = !members.is_empty()
+            && members
+                .iter()
+                .all(|member| has(applies_share_updates_key(*member)));
+        kafka::SHARE_META_LOG.store(share_meta, std::sync::atomic::Ordering::Release);
         let mut stamping = 0;
         let mut share_logging = 0;
         for (_, shard) in admin.wal.all() {

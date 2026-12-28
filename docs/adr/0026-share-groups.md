@@ -736,3 +736,29 @@ Step 2b, part 1: share state in the WAL for `wal` topics, 2026-12-27.
     - a new shard leader, after the old one is killed, rebuilds from the
       WAL and hands out only the released record, at count 2.
 
+Step 2b, part 2: share state for `r2` topics, 2026-12-27.
+
+- `r2` topics log share state in the metadata group, the leader of their
+  share-partitions.
+  - The metadata `ShareUpdate` command (log position 44) carries the same
+    logged form, start offset and term as the WAL's.
+  - It is stored as JSON under `share/{topic id}/{partition}/{group}`, on
+    disk and in metadata snapshots with every other key.
+  - `in_term` refuses an update whose entry landed in another term.
+- The broker's share code goes through one log target: the WAL shard for
+  a `wal` topic, the metadata group for an `r2` one.
+  - Metadata updates are queued with `MetadataNode::enqueue`, which keeps
+    call order through the group commit, as `client_write_ff` does for the
+    WAL.
+  - The rebuild read is a linearizable metadata read.
+  - Fencing, retirement, commit tracking and the fetch barrier are the
+    same for both.
+- Every metadata member must write `capability/applies-share-updates/{node}`
+  before `r2` share-partitions are served. Until then they answer
+  `LEADER_NOT_AVAILABLE`. `camus_share_metadata_logging` shows the gate.
+- Share state is no longer kept in memory only, for either topic kind.
+- Tests:
+  - metadata: updates merge, a stale term is refused, and log position 44
+    is pinned;
+  - `it share_fetch::r2_acknowledgements_survive_a_restart` (MinIO).
+

@@ -4,9 +4,9 @@
 //! `docs/kafka-share-fetch-port.md` (section numbers below refer to it).
 //!
 //! A preview: served only with `CAMUS_SHARE_FETCH_PREVIEW=1`, and never
-//! listed in `ApiVersions`. Share state lives in memory until step 2b logs
-//! it through the WAL, so a restart or leader change forgets acquisitions
-//! and acks.
+//! listed in `ApiVersions`. Share state is logged, in the WAL shard for a
+//! `wal` topic and in the metadata group for an `r2` one, and never kept
+//! unlogged.
 //!
 //! - A share-partition lives on the broker that leads its partition: the
 //!   WAL shard leader for a `wal` topic, the metadata leader for an `r2`
@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use camus_metadata::group_config::{self, OffsetReset};
+use camus_metadata::share_state;
 use camus_metadata::Topic;
 use camus_protocol::batch;
 use camus_protocol::messages::share_acknowledge_response::{
@@ -237,6 +238,21 @@ impl Entry {
         }
     }
 }
+
+/// Whether every metadata member applies `ShareUpdate`, as the capability
+/// gate last found: until then `r2` share-partitions are refused.
+pub static SHARE_META_LOG: AtomicBool = AtomicBool::new(false);
+
+/// Where a share-partition's updates are logged (ADR 0026, step 2b).
+enum LogTarget {
+    /// A `wal` topic's WAL shard.
+    Wal(Arc<camus_wal::Shard>),
+    /// The metadata group, for an `r2` topic.
+    Meta,
+}
+
+/// Resolves when a queued share update commits, or with its error code.
+type Committing = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), i16>> + Send>>;
 
 /// The partition code for a failed share update.
 fn write_code(err: &camus_wal::WriteError) -> i16 {
@@ -501,7 +517,7 @@ impl Kafka {
         settings: &GroupShare,
     ) -> Result<Shared, i16> {
         let key: Key = (group.to_string(), topic_id, partition);
-        let shard = self.share_shard(topic, partition)?;
+        let target = self.share_target(topic, partition)?;
         if let Some(found) = self.share.get(&key) {
             if self.share_current(&found, topic, partition) {
                 return Ok(found);
@@ -518,14 +534,10 @@ impl Kafka {
             self.share.drop_key(&key);
         }
         let epoch = self.partition_epoch(topic, partition);
-        let term = shard.as_ref().map_or(0, |shard| shard.term());
-        let logged = match &shard {
-            Some(shard) => shard
-                .share_state(group, topic_id.as_bytes(), partition)
-                .await
-                .map_err(|err| write_code(&err))?,
-            None => None,
-        };
+        let term = self.target_term(&target);
+        let logged = self
+            .target_state(&target, topic, group, topic_id, partition)
+            .await?;
         let state = match logged {
             Some(logged) => logged.restore(),
             None => {
@@ -561,31 +573,131 @@ impl Kafka {
         Ok(created)
     }
 
-    /// The WAL shard that logs this partition's share updates. `Ok(None)`
-    /// for an `r2` topic, whose share state stays in memory for now. A
-    /// `wal` topic whose shard does not log share updates yet, after a
-    /// restart or while a member is on an older release, is refused with a
-    /// retriable error: its state is never kept unlogged.
-    fn share_shard(
-        &self,
-        topic: &Topic,
-        partition: i32,
-    ) -> Result<Option<Arc<camus_wal::Shard>>, i16> {
+    /// Where this partition's share updates are logged: its WAL shard for
+    /// a `wal` topic, the metadata group for an `r2` one. Until that log
+    /// takes share updates, just after a restart or while a member is on an
+    /// older release, the partition is refused with a retriable error:
+    /// share state is never kept unlogged.
+    fn share_target(&self, topic: &Topic, partition: i32) -> Result<LogTarget, i16> {
         if topic.durability != "wal" {
-            return Ok(None);
+            return if SHARE_META_LOG.load(Ordering::Acquire) {
+                Ok(LogTarget::Meta)
+            } else {
+                Err(LEADER_NOT_AVAILABLE)
+            };
         }
         match self.wal_of(topic, partition) {
-            Some(shard) if shard.share_logging() => Ok(Some(shard)),
+            Some(shard) if shard.share_logging() => Ok(LogTarget::Wal(shard)),
             Some(_) => Err(LEADER_NOT_AVAILABLE),
             None => Err(NOT_LEADER_OR_FOLLOWER),
+        }
+    }
+
+    /// The log's current Raft term, which fences stale state.
+    fn target_term(&self, target: &LogTarget) -> u64 {
+        match target {
+            LogTarget::Wal(shard) => shard.term(),
+            LogTarget::Meta => self.node.raft.metrics().borrow().current_term,
+        }
+    }
+
+    /// A share-partition's logged state, read once leadership is confirmed,
+    /// so every committed update is in it.
+    async fn target_state(
+        &self,
+        target: &LogTarget,
+        topic: &Topic,
+        group: &str,
+        topic_id: Uuid,
+        partition: i32,
+    ) -> Result<Option<camus_share::Logged>, i16> {
+        match target {
+            LogTarget::Wal(shard) => shard
+                .share_state(group, topic_id.as_bytes(), partition)
+                .await
+                .map_err(|err| write_code(&err)),
+            LogTarget::Meta => {
+                self.node
+                    .linearizable()
+                    .await
+                    .map_err(|_| NOT_LEADER_OR_FOLLOWER)?;
+                let raw = self
+                    .node
+                    .read_local(&share_state::key(&topic.id, partition, group))
+                    .ok()
+                    .flatten();
+                Ok(share_state::parse(raw.as_deref()))
+            }
+        }
+    }
+
+    /// Queue one update to the log, in call order, and return what resolves
+    /// when it commits.
+    #[allow(clippy::too_many_arguments)]
+    async fn target_submit(
+        &self,
+        target: &LogTarget,
+        topic: &Topic,
+        group: &str,
+        topic_id: Uuid,
+        partition: i32,
+        start: i64,
+        ranges: Vec<LoggedRange>,
+        term: u64,
+    ) -> Result<Committing, i16> {
+        match target {
+            LogTarget::Wal(shard) => {
+                let pending = shard
+                    .submit_share(
+                        group.to_string(),
+                        *topic_id.as_bytes(),
+                        partition,
+                        start,
+                        ranges,
+                        term,
+                    )
+                    .await
+                    .map_err(|err| write_code(&err))?;
+                Ok(Box::pin(async move {
+                    match pending.wait().await {
+                        Ok(response) if response.error_code == 0 => Ok(()),
+                        Ok(response) => Err(response.error_code),
+                        Err(err) => Err(write_code(&err)),
+                    }
+                }))
+            }
+            LogTarget::Meta => {
+                if !self.leader() {
+                    return Err(NOT_LEADER_OR_FOLLOWER);
+                }
+                let committing = self
+                    .node
+                    .enqueue(camus_metadata::Command::ShareUpdate {
+                        group: group.to_string(),
+                        topic_id: topic.id.clone(),
+                        partition,
+                        start,
+                        ranges,
+                        term,
+                    })
+                    .await
+                    .map_err(|_| NOT_LEADER_OR_FOLLOWER)?;
+                Ok(Box::pin(async move {
+                    match committing.await {
+                        Ok(response) if response.error_code == 0 => Ok(()),
+                        Ok(response) => Err(response.error_code),
+                        Err(_) => Err(NOT_LEADER_OR_FOLLOWER),
+                    }
+                }))
+            }
         }
     }
 
     /// Whether `entry` still describes the partition: built under its
     /// leader epoch and its shard's term, with no failed update.
     fn share_current(&self, entry: &Entry, topic: &Topic, partition: i32) -> bool {
-        let term = match self.share_shard(topic, partition) {
-            Ok(shard) => shard.map_or(0, |shard| shard.term()),
+        let term = match self.share_target(topic, partition) {
+            Ok(target) => self.target_term(&target),
             Err(_) => return false,
         };
         entry.epoch == self.partition_epoch(topic, partition)
@@ -618,15 +730,8 @@ impl Kafka {
                 Err(UNKNOWN_SERVER_ERROR)
             };
         }
-        let shard = match self.share_shard(topic, partition) {
-            Ok(Some(shard)) => shard,
-            Ok(None) => {
-                return if state.apply(update) {
-                    Ok(None)
-                } else {
-                    Err(UNKNOWN_SERVER_ERROR)
-                };
-            }
+        let target = match self.share_target(topic, partition) {
+            Ok(target) => target,
             Err(code) => {
                 if keep {
                     state.apply(update);
@@ -644,7 +749,7 @@ impl Kafka {
         }
         // Built under another term, this state may be stale: log nothing
         // from it, and rebuild it from the log.
-        let stale = entry.term != shard.term();
+        let stale = entry.term != self.target_term(&target);
         let in_flight = entry
             .queued
             .load(Ordering::Acquire)
@@ -665,23 +770,25 @@ impl Kafka {
             });
         }
         let ranges: Vec<LoggedRange> = update.changes.iter().map(LoggedRange::from).collect();
-        let queued = shard
-            .submit_share(
-                group.to_string(),
-                *topic_id.as_bytes(),
+        let queued = self
+            .target_submit(
+                &target,
+                topic,
+                group,
+                topic_id,
                 partition,
                 update.start,
                 ranges,
                 entry.term,
             )
             .await;
-        let pending = match queued {
-            Ok(pending) => pending,
-            Err(err) => {
+        let committing = match queued {
+            Ok(committing) => committing,
+            Err(code) => {
                 if keep {
                     state.apply(update);
                 }
-                return Err(write_code(&err));
+                return Err(code);
             }
         };
         let seq = entry.queued.fetch_add(1, Ordering::AcqRel) + 1;
@@ -695,11 +802,7 @@ impl Kafka {
         // a fetch waiting on this update forever.
         let progress = Arc::clone(entry);
         tokio::spawn(async move {
-            let outcome = match pending.wait().await {
-                Ok(response) if response.error_code == 0 => Ok(()),
-                Ok(response) => Err(response.error_code),
-                Err(err) => Err(write_code(&err)),
-            };
+            let outcome = committing.await;
             progress.logged.send_modify(|progress| {
                 match outcome {
                     Ok(()) => progress.committed(seq),

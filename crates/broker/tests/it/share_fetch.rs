@@ -26,8 +26,8 @@ use camus_protocol::messages::{
 };
 use camus_protocol::protocol::StrBytes;
 use support::{
-    connect, create_wal_topic, init, kafka_addr, partition_leader, produce, recv, send, single,
-    wait_settled, Node, Opts, TOPIC,
+    connect, create_topic, create_wal_topic, init, kafka_addr, partition_leader, produce, recv,
+    send, single, wait_settled, Node, Opts, TOPIC,
 };
 use uuid::Uuid;
 
@@ -561,6 +561,12 @@ fn a_broker_that_does_not_lead_names_the_leader() -> TestResult {
 
 /// Wait until `node` logs share updates on its shards (ADR 0026, step 2b).
 fn wait_share_logging(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
+    wait_gauge(node, "camus_share_logging_shards")
+}
+
+/// Wait until gauge `name` on `node` is above zero.
+fn wait_gauge(node: &Node, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix = format!("{name} ");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let body = reqwest::blocking::get(format!("http://{}/metrics", node.http))
@@ -569,7 +575,7 @@ fn wait_share_logging(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_default();
         let on = body
             .lines()
-            .find_map(|line| line.strip_prefix("camus_share_logging_shards "))
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
             .and_then(|value| value.trim().parse::<u64>().ok())
             .is_some_and(|shards| shards > 0);
         if on {
@@ -683,5 +689,37 @@ fn a_wal_topic_is_refused_until_its_shard_logs_share_updates() -> TestResult {
         .and_then(|topic| topic.partitions.first())
         .map(|partition| partition.error_code);
     assert_eq!(code, Some(LEADER_NOT_AVAILABLE));
+    Ok(())
+}
+
+/// `r2` topics log share state in the metadata group: a restart keeps the
+/// acknowledgements, as on `wal` topics. Needs MinIO.
+#[test]
+fn r2_acknowledgements_survive_a_restart() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("r2 share state; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let mut node = Node::with(1, root.path(), preview());
+    init(std::slice::from_ref(&node), &[1]);
+    wait_settled(&[&node]);
+    let addr = kafka_addr(&node);
+    create_topic(&addr, "r2");
+    partition_leader(&addr, None);
+    wait_gauge(&node, "camus_share_metadata_logging")?;
+    let topic = topic_id(&addr)?;
+    settle_three(&addr, topic)?;
+    assert_eq!(produce(&addr, "four").0, 0);
+
+    node.restart();
+    wait_settled(&[&node]);
+    wait_gauge(&node, "camus_share_metadata_logging")?;
+    let addr = kafka_addr(&node);
+    let mut c = Member::new(&addr, "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(15))?,
+        vec![(1, 1, 2), (3, 3, 1)]
+    );
     Ok(())
 }
