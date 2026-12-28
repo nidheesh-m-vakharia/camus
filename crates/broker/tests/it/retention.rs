@@ -109,7 +109,13 @@ fn expired_extents_are_cut_and_their_objects_deleted() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(fetch_code(&addr, 0), 1, "an expired offset is out of range");
-    assert!(metric(&node.http, "retention_cuts") >= 1);
+    // The cut is counted after its metadata commit returns, so the log
+    // start can be visible a moment before the counter moves.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while metric(&node.http, "retention_cuts") == 0 {
+        assert!(Instant::now() < deadline, "the cut was never counted");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while metric(&node.http, "sweep_objects_deleted") == 0 {

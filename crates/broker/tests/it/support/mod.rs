@@ -521,13 +521,13 @@ impl Node {
                 command.env("CAMUS_QUIET_FLUSH_MS", flush);
             }
         }
-        let child = command
+        let mut child = command
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
             .unwrap();
-        let http = wait_file(&dir.join("listen-addr"));
-        wait_file(&dir.join("kafka-addr"));
+        let http = wait_started(&mut child, dir, "listen-addr");
+        wait_started(&mut child, dir, "kafka-addr");
         Self {
             id,
             child,
@@ -541,6 +541,38 @@ impl Node {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
     }
+}
+
+/// Wait for a starting broker to write `name` in `dir`. If it exits or
+/// takes longer than 30 s, panic with how it ended and the end of its log, so
+/// a failed start (a port taken while it was down, a recovery error) is told
+/// apart from a slow one.
+fn wait_started(child: &mut std::process::Child, dir: &Path, name: &str) -> String {
+    let start = Instant::now();
+    let path = dir.join(name);
+    let ended = loop {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            break format!("exited with {status}");
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            break "still running".to_string();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let log = std::fs::read_to_string(dir.join("broker.log")).unwrap_or_default();
+    let tail: Vec<&str> = log.lines().rev().take(30).collect();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    panic!(
+        "broker in {} did not write {name} after {:?}: {ended}\n{}",
+        dir.display(),
+        start.elapsed(),
+        tail.join("\n")
+    );
 }
 
 pub fn wait_file(path: &Path) -> String {
@@ -937,10 +969,25 @@ fn post_init(nodes: &[Node], body: &serde_json::Value) {
 }
 
 fn post_init_at(http: &str, body: &serde_json::Value) -> Result<(), Box<dyn std::error::Error>> {
-    let init = reqwest::blocking::Client::new()
+    // `/admin/init` returns once every voter of every shard has the
+    // membership, waiting up to 30 s for each, and answers with an error
+    // past its own deadlines. reqwest's default 30 s timeout cut it off on
+    // a loaded CI runner, so wait longer than the handler can.
+    let init = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()?
         .post(format!("http://{http}/admin/init"))
         .json(body)
-        .send()?;
+        .send()
+        .map_err(|err| {
+            let mut message = err.to_string();
+            let mut source = std::error::Error::source(&err);
+            while let Some(cause) = source {
+                message.push_str(&format!(": {cause}"));
+                source = cause.source();
+            }
+            message
+        })?;
     if !init.status().is_success() {
         return Err(format!("init failed: {}", init.text()?).into());
     }

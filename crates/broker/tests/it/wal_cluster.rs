@@ -170,7 +170,21 @@ fn a_client_reads_the_replica_in_its_rack() -> Result<(), std::io::Error> {
         .find(|node| node.id == meta_leader)
         .ok_or_else(|| std::io::Error::other("no metadata leader"))?;
     create_wal_topic(&kafka_addr(controller));
-    let (leader, leader_addr) = partition_leader(&kafka_addr(&nodes[0]), None);
+    // Right after the create, the named leader may not have applied the
+    // topic yet (3) or may have handed leadership on (6). Both are
+    // retriable; ask again, as a client would.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let (leader, leader_addr) = loop {
+        let (leader, leader_addr) = partition_leader(&kafka_addr(&nodes[0]), None);
+        let (code, offset) = produce(&leader_addr, "zoned");
+        if (code, offset) == (0, 0) {
+            break (leader, leader_addr);
+        }
+        if !matches!(code, 3 | 6) || std::time::Instant::now() > deadline {
+            return Err(std::io::Error::other(format!("produce {code} {offset}")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     let leader_http = nodes
         .iter()
         .find(|node| node.id == leader)
@@ -185,10 +199,6 @@ fn a_client_reads_the_replica_in_its_rack() -> Result<(), std::io::Error> {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-    }
-    let (code, offset) = produce(&leader_addr, "zoned");
-    if (code, offset) != (0, 0) {
-        return Err(std::io::Error::other(format!("produce {code} {offset}")));
     }
     let client_rack = if leader == 1 { "west" } else { "east" };
     let mut stream = connect(&leader_addr);
