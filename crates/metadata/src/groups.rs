@@ -88,6 +88,12 @@ pub struct GroupRecord {
     /// time while the group stays empty. Offset retention counts from here.
     #[serde(default = "no_time")]
     pub empty_since_ms: i64,
+    /// A share group's incarnation (ADR 0026, step 3): a random id taken
+    /// when the group is created. Its share state is logged under it, so a
+    /// group deleted and created again under the same id starts fresh.
+    /// `0` for other groups and for records written before it.
+    #[serde(default)]
+    pub incarnation: u64,
 }
 
 fn no_time() -> i64 {
@@ -105,6 +111,7 @@ impl Default for GroupRecord {
             kind: String::new(),
             target: BTreeMap::new(),
             empty_since_ms: no_time(),
+            incarnation: 0,
         }
     }
 }
@@ -133,7 +140,7 @@ pub struct OffsetCommit {
     pub record: OffsetRecord,
 }
 
-fn hex(text: &str) -> String {
+pub fn hex(text: &str) -> String {
     text.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
 

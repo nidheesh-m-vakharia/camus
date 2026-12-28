@@ -110,6 +110,9 @@ pub(super) struct Entry {
     /// Under another term this may be stale, so it logs nothing and is
     /// rebuilt from the log.
     term: u64,
+    /// The group name its state is logged under: the group, its incarnation
+    /// and the partition's reset epoch (ADR 0026, step 3).
+    log_group: String,
     /// Updates queued to the WAL so far, numbered from 1. Bumped under the
     /// state lock, in the order they were queued.
     queued: AtomicU64,
@@ -177,12 +180,13 @@ const RETIRE_WAIT: Duration = Duration::from_secs(2);
 const COMMIT_WAIT: Duration = Duration::from_secs(15);
 
 impl Entry {
-    fn new(state: SharePartition, epoch: i32, term: u64) -> Self {
+    fn new(state: SharePartition, epoch: i32, term: u64, log_group: String) -> Self {
         Self {
             state: tokio::sync::Mutex::new(state),
             fetching: AtomicBool::new(false),
             epoch,
             term,
+            log_group,
             queued: AtomicU64::new(0),
             logged: tokio::sync::watch::Sender::new(Progress::default()),
         }
@@ -596,6 +600,33 @@ impl Kafka {
         }
     }
 
+    /// Which state of `group` a partition is on (ADR 0026, step 3): the log
+    /// group name, from the group's incarnation and the partition's reset
+    /// epoch, and the offset a reset asked the next state to start at.
+    fn share_generation(
+        &self,
+        group: &str,
+        topic: &Topic,
+        partition: i32,
+    ) -> Result<(String, Option<i64>), i16> {
+        let incarnation = self
+            .node
+            .read_local(&camus_metadata::groups::group_key(group))
+            .map_err(|_| LEADER_NOT_AVAILABLE)?
+            .and_then(|raw| serde_json::from_str::<camus_metadata::groups::GroupRecord>(&raw).ok())
+            .map_or(0, |record| record.incarnation);
+        let reset = self
+            .node
+            .read_local(&share_state::reset_key(group, &topic.id, partition))
+            .map_err(|_| LEADER_NOT_AVAILABLE)?
+            .and_then(|raw| serde_json::from_str::<share_state::ResetRow>(&raw).ok())
+            .unwrap_or_default();
+        Ok((
+            share_state::log_group(group, incarnation, reset.epoch),
+            reset.start,
+        ))
+    }
+
     /// `group`'s share-partition for a partition. When it is missing, or a
     /// logged update failed, it is rebuilt from the WAL's logged state, or
     /// created at the offset `share.auto.offset.reset` gives when nothing is
@@ -611,13 +642,13 @@ impl Kafka {
         let key: Key = (group.to_string(), topic_id, partition);
         let target = self.share_target(topic, partition)?;
         if let Some(found) = self.share.get(&key) {
-            if self.share_current(&found, topic, partition) {
+            if self.share_current(&found, group, topic, partition) {
                 return Ok(found);
             }
         }
         let _build = self.share.build_lock(&key).lock().await;
         if let Some(found) = self.share.get(&key) {
-            if self.share_current(&found, topic, partition) {
+            if self.share_current(&found, group, topic, partition) {
                 return Ok(found);
             }
             // The leader moved since, or a write failed: retire the old
@@ -627,12 +658,15 @@ impl Kafka {
         }
         let epoch = self.partition_epoch(topic, partition);
         let term = self.target_term(&target);
+        let (log_group, reset_start) = self.share_generation(group, topic, partition)?;
         let logged = self
-            .target_state(&target, topic, group, topic_id, partition)
+            .target_state(&target, topic, &log_group, topic_id, partition)
             .await?;
-        let state = match logged {
-            Some(logged) => logged.restore(),
-            None => {
+        let state = match (logged, reset_start) {
+            (Some(logged), _) => logged.restore(),
+            // The first state after an offset alter starts where it said.
+            (None, Some(start)) => SharePartition::new(start),
+            (None, None) => {
                 let timestamp = match settings.reset {
                     OffsetReset::Earliest => -2,
                     OffsetReset::Latest => -1,
@@ -661,7 +695,7 @@ impl Kafka {
             metrics::PARTITIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err(LEADER_NOT_AVAILABLE);
         }
-        let created: Shared = Arc::new(Entry::new(state, epoch, term));
+        let created: Shared = Arc::new(Entry::new(state, epoch, term, log_group));
         partitions.insert(key, Arc::clone(&created));
         metrics::PARTITIONS.store(partitions.len() as u64, Ordering::Relaxed);
         Ok(created)
@@ -795,14 +829,19 @@ impl Kafka {
     }
 
     /// Whether `entry` still describes the partition: built under its
-    /// leader epoch and its shard's term, with no failed update.
-    fn share_current(&self, entry: &Entry, topic: &Topic, partition: i32) -> bool {
+    /// leader epoch, its log's term and the group's current state, with no
+    /// failed update.
+    fn share_current(&self, entry: &Entry, group: &str, topic: &Topic, partition: i32) -> bool {
         let term = match self.share_target(topic, partition) {
             Ok(target) => self.target_term(&target),
             Err(_) => return false,
         };
+        let current = self
+            .share_generation(group, topic, partition)
+            .is_ok_and(|(log_group, _)| log_group == entry.log_group);
         entry.epoch == self.partition_epoch(topic, partition)
             && entry.term == term
+            && current
             && !entry.failed()
     }
 
@@ -875,7 +914,7 @@ impl Kafka {
             .target_submit(
                 &target,
                 topic,
-                group,
+                &entry.log_group,
                 topic_id,
                 partition,
                 update.start,
@@ -977,7 +1016,7 @@ impl Kafka {
             return Err((UNKNOWN_TOPIC_OR_PARTITION, None));
         }
         let shared = match self.share.get(&key) {
-            Some(shared) if self.share_current(&shared, &topic, partition) => shared,
+            Some(shared) if self.share_current(&shared, group, &topic, partition) => shared,
             _ => return Err((UNKNOWN_TOPIC_OR_PARTITION, None)),
         };
         let mut changed = Vec::new();
@@ -1188,7 +1227,7 @@ impl Kafka {
             };
             // Stale state, from before a leader change, must not overwrite
             // what another leader logged.
-            if !self.share_current(&shared, &topic, partition) {
+            if !self.share_current(&shared, &key.group, &topic, partition) {
                 continue;
             }
             // Nobody waits for this: a failed write leaves the records
@@ -1738,7 +1777,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_retired_entry_waits_for_its_queued_updates() -> Result<(), i16> {
-        let entry = Arc::new(Entry::new(SharePartition::new(0), 0, 1));
+        let entry = Arc::new(Entry::new(SharePartition::new(0), 0, 1, "g".into()));
         entry.queued.store(2, Ordering::Release);
         entry.logged.send_modify(|progress| {
             progress.committed(1);
@@ -1765,7 +1804,7 @@ mod tests {
     async fn eviction_retires_and_never_takes_held_or_unsettled_state() {
         let state = ShareState::new();
         let entry = |queued: u64| {
-            let made = Arc::new(Entry::new(SharePartition::new(0), 0, 1));
+            let made = Arc::new(Entry::new(SharePartition::new(0), 0, 1, "g".into()));
             made.queued.store(queued, Ordering::Release);
             made
         };

@@ -150,6 +150,9 @@ pub(super) fn apply(
         let mut group = Group::new();
         group.share = true;
         group.protocol_type = Some("share".into());
+        // A fresh id, so share state logged for an earlier group of this
+        // name is never read for this one (ADR 0026, step 3).
+        group.incarnation = uuid::Uuid::new_v4().as_u64_pair().0.max(1);
         group
     });
     // Taken before this heartbeat changes anything, to put back on a

@@ -236,6 +236,16 @@ impl SharePartition {
         self.end
     }
 
+    /// Records past the start that are finished, acknowledged or archived:
+    /// Kafka's `deliveryCompleteCount`, which describe subtracts for lag.
+    pub fn completed(&self) -> u64 {
+        self.runs
+            .range(self.start..)
+            .filter(|(_, run)| run.state.terminal())
+            .map(|(offset, run)| u64::try_from(run.last - offset + 1).unwrap_or(0))
+            .sum()
+    }
+
     /// Offsets in the window, finished ones and gaps included (3.4).
     pub fn in_flight(&self) -> usize {
         if self.runs.is_empty() {

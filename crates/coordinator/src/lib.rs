@@ -340,6 +340,8 @@ struct Group {
     consumer: bool,
     /// KIP-932 share group (ADR 0026).
     share: bool,
+    /// A share group's incarnation, stored with it (ADR 0026, step 3).
+    incarnation: u64,
     /// Target assignment at `generation`: member, topic id, partitions.
     target: BTreeMap<String, BTreeMap<String, Vec<i32>>>,
     /// Topic name to `(topic id, partitions)`, refreshed on each heartbeat.
@@ -364,6 +366,7 @@ impl Group {
             next_order: 0,
             consumer: false,
             share: false,
+            incarnation: 0,
             target: BTreeMap::new(),
             topic_cache: BTreeMap::new(),
         }
@@ -401,6 +404,7 @@ impl Group {
         group.next_order = group.members.len() as u64;
         group.consumer = record.kind == "consumer";
         group.share = record.kind == "share";
+        group.incarnation = record.incarnation;
         group.target = record.target.clone();
         if group.share {
             group.state = if group.members.is_empty() {
@@ -463,6 +467,7 @@ impl Group {
             },
             target: self.target.clone(),
             empty_since_ms: -1,
+            incarnation: self.incarnation,
         }
     }
 

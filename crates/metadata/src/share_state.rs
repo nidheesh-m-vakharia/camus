@@ -11,6 +11,60 @@ pub const STALE_TERM: u64 = u64::MAX;
 /// Kafka's UNKNOWN_SERVER_ERROR, for a refused update.
 const REFUSED: i16 = -1;
 
+/// The group name a share-partition's state is logged under: the group, its
+/// incarnation, and the partition's reset epoch (ADR 0026, step 3), in
+/// fixed-width hex so any group id parses back. A group created again, or a
+/// partition whose offsets were altered or deleted, gets a new name, so its
+/// old state is never read.
+pub fn log_group(group: &str, incarnation: u64, reset_epoch: u32) -> String {
+    format!("{group}/{incarnation:016x}/{reset_epoch:08x}")
+}
+
+/// An `AlterShareGroupOffsets` or `DeleteShareGroupOffsets` on one
+/// share-partition: the next state starts at `start`, or at
+/// `share.auto.offset.reset` when it is `None` (ADR 0026, step 3).
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResetRow {
+    pub epoch: u32,
+    pub start: Option<i64>,
+}
+
+/// The key of a share-partition's reset row.
+pub fn reset_key(group: &str, topic_id: &str, partition: i32) -> String {
+    format!(
+        "share-reset/{}/{topic_id}/{partition}",
+        crate::groups::hex(group)
+    )
+}
+
+/// What a share-partition's owner last published for
+/// `DescribeShareGroupOffsets`: its start offset, the finished records past
+/// it, the partition's high watermark, and the log group it was taken under.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SummaryRow {
+    pub log_group: String,
+    pub start: i64,
+    pub completed: u64,
+    pub high_watermark: i64,
+}
+
+/// The key of a share-partition's summary row.
+pub fn summary_key(group: &str, topic_id: &str, partition: i32) -> String {
+    format!(
+        "share-summary/{}/{topic_id}/{partition}",
+        crate::groups::hex(group)
+    )
+}
+
+/// The prefix of every summary and reset row of one group.
+pub fn group_prefixes(group: &str) -> [String; 2] {
+    let hex = crate::groups::hex(group);
+    [
+        format!("share-summary/{hex}/"),
+        format!("share-reset/{hex}/"),
+    ]
+}
+
 /// The key of one share-partition's logged state.
 pub fn key(topic_id: &str, partition: i32, group: &str) -> String {
     format!("share/{topic_id}/{partition}/{group}")
