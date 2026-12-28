@@ -129,6 +129,8 @@ Histogram buckets are 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500 ms, and
 | `camus_share_acquired_records_total` | counter | Records acquired by share fetches. |
 | `camus_share_lock_timeouts_total` | counter | Records whose acquisition lock ran out (Kafka's `AcquisitionLockTimeoutPerSec`). |
 | `camus_share_partitions_refused_total` | counter | New share-partitions refused at the broker's cap of 1,000 (`LEADER_NOT_AVAILABLE`). |
+| `camus_share_logged_partitions` | gauge | Share-partitions logged on the WAL shards this broker leads, as the last sweep counted. At most 65,536 per shard. |
+| `camus_share_swept_partitions_total` | counter | Stale share-partitions the sweep removed from WAL shards this broker leads: their topic was deleted, or their group was created again or reset. |
 | `camus_share_partitions` | gauge | Share-partitions held on this broker, at most 1,000. |
 | `camus_share_sessions` | gauge | Open share sessions on this broker, at most 2,000. |
 | `camus_stamped_objects` | gauge | 1 while every metadata member reads stamped objects, so uploads write footer version 2 and extent stamps (ADR 0018, phase 3). |

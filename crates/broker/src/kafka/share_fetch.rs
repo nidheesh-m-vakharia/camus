@@ -292,7 +292,7 @@ fn count_acks(acks: &[AckBatch], changed: &[camus_share::Change]) {
             .sum()
     };
     for ack in acks {
-        let mut segment = |first: i64, last: i64, ty: i8| {
+        let segment = |first: i64, last: i64, ty: i8| {
             let records = if ty == 4 {
                 u64::try_from(last - first + 1).unwrap_or(0)
             } else {
@@ -992,7 +992,6 @@ impl Kafka {
         entry: &Shared,
         state: &mut SharePartition,
         topic: &Topic,
-        group: &str,
         topic_id: Uuid,
         partition: i32,
         settings: &GroupShare,
@@ -1049,13 +1048,11 @@ impl Kafka {
             Some(shared) if self.share_current(&shared, group, &topic, partition) => shared,
             _ => return Err((UNKNOWN_TOPIC_OR_PARTITION, None)),
         };
-        let mut changed = Vec::new();
+        let changed;
         let seq = {
             let mut state = shared.state.lock().await;
-            self.share_expire(
-                &shared, &mut state, &topic, group, topic_id, partition, settings,
-            )
-            .await;
+            self.share_expire(&shared, &mut state, &topic, topic_id, partition, settings)
+                .await;
             let update = state
                 .acknowledge(member, acks, &settings.limits, Instant::now())
                 .map_err(|code| (code, None))?;
@@ -1121,10 +1118,8 @@ impl Kafka {
         let _reading = FetchLock(&shared.fetching);
         let from = {
             let mut state = shared.state.lock().await;
-            self.share_expire(
-                &shared, &mut state, topic, group, topic_id, partition, settings,
-            )
-            .await;
+            self.share_expire(&shared, &mut state, topic, topic_id, partition, settings)
+                .await;
             if !state.can_acquire(&settings.limits) {
                 return None;
             }

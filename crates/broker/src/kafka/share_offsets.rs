@@ -273,7 +273,7 @@ impl Kafka {
         let refuse = |code: i16, message: Option<String>| {
             let mut response = AlterShareGroupOffsetsResponse::default();
             response.error_code = code;
-            response.error_message = message.map(|text| StrBytes::from_string(text));
+            response.error_message = message.map(StrBytes::from_string);
             frame_of(version, header.correlation_id, &response)
         };
         let group = request.group_id.0.to_string();

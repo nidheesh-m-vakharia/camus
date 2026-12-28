@@ -82,10 +82,7 @@ impl Logged {
         // The part of the current old range not yet emitted.
         let mut rest: Option<LoggedRange> = None;
         for change in changes.iter().filter(|change| change.first <= change.last) {
-            loop {
-                let Some(range) = rest.take().or_else(|| old.next()) else {
-                    break;
-                };
+            while let Some(range) = rest.take().or_else(|| old.next()) {
                 if range.last < change.first {
                     push(range);
                     continue;

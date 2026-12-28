@@ -827,3 +827,79 @@ Step 2c: throttling, `read_committed`, metrics, 2026-12-27.
       commits, on a `wal` topic and, with MinIO, an `r2` topic;
     - the metrics count acknowledgements and records.
 
+Step 3: share group offsets and deleting share state, 2026-12-28.
+
+- **Generations.** A share-partition's state is logged under a name
+  `{group}/{incarnation}/{reset epoch}`, in fixed-width hex.
+  - The incarnation is a random id the coordinator gives a share group
+    when it creates it, and is stored on its record.
+  - The reset epoch is per partition, in a reset row that alter and delete
+    write.
+  - A share group deleted and created again under the same id gets a new
+    incarnation, so its predecessor's state is never read; that fixes the
+    group inheriting the old position and delivery counts.
+  - A reset row written for an earlier incarnation is ignored.
+- **The owner sees the change on its next touch.** A share-partition whose
+  generation no longer matches is stale. It is retired, so it waits for
+  its queued updates, and rebuilt. The first state after an alter starts at
+  the altered offset; after a delete, at `share.auto.offset.reset`. That is
+  Kafka's "fresh start", with no inter-broker call. Between the metadata
+  commit and the owner's next touch, the old state can still hand out
+  records, as Kafka's cached share-partition can until its next write is
+  fenced.
+- **`DescribeShareGroupOffsets`** (v0-1), on the metadata leader.
+  - Share-partition owners publish a summary row per partition every 2
+    seconds, when it changes: start, finished records past it, high
+    watermark, and its generation.
+  - Describe uses a row only if it is from the current generation, and
+    reports lag as `high watermark − start − finished`. An altered
+    partition not fetched since reports its altered start.
+  - It follows Kafka's quirks: `-1`s with no error where the group has no
+    state, unknown topics with a zero id, and unauthorized listed topics
+    with `TOPIC_AUTHORIZATION_FAILED`.
+- **`AlterShareGroupOffsets`** (v0):
+  - group READ ACL, `INVALID_GROUP_ID`, then the coordinator;
+  - get-or-create the share group, as Kafka does;
+  - `GROUP_ID_NOT_FOUND` "Group X is not a share group." for another kind
+    of group, and `NON_EMPTY_GROUP` while members are joined;
+  - per topic, READ ACL, unknown topic or partition;
+  - no check on the start offset, as in Kafka.
+- **`DeleteShareGroupOffsets`** (v0):
+  - group DELETE ACL;
+  - the group must exist as a share group and be empty;
+  - per topic, READ ACL, unknown topic, or "There is no offset information
+    to delete." when the group has no state there.
+  - It writes reset rows that start the next state at
+    `share.auto.offset.reset`.
+- **The sweep**, every minute (`CAMUS_SHARE_SWEEP_MS`).
+  - Stale state is state whose topic is gone, or whose group was created
+    again or reset since.
+  - The metadata group judges every key at its point in the log, so a
+    replica's lagging view can never drop live state:
+    - metadata `ShareDrop` (position 45) removes metadata rows still stale
+      at apply (`r2` state, summaries, reset rows), keeping the row count;
+    - metadata `ShareStale` (position 46) answers, without changing
+      anything, which of a shard leader's WAL keys are stale;
+    - WAL `ShareDrop` (position 8) removes those.
+  - Generations only move forward, so a key judged stale never becomes
+    live again.
+  - All three are gated by `capability/sweeps-share-state/{node}`.
+  - `camus_share_logged_partitions` and `camus_share_swept_partitions_total`
+    show it working.
+- All three offset APIs are served only under the preview, until the
+  advertising step.
+- **Tests:**
+  - metadata:
+    - stale judging across topics, incarnations and resets;
+    - log positions 45 and 46 are pinned.
+  - WAL: log position 8 is pinned.
+  - `it share_fetch::`:
+    - describe reports the start and lag;
+    - alter is refused on a non-empty group and moves an empty group's
+      start;
+    - alter creates a missing group;
+    - delete restarts at the reset policy, and refuses a topic with no
+      state;
+    - a group created again starts fresh;
+    - the sweep removes replaced state and keeps live state.
+
