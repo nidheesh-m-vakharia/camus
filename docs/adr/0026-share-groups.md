@@ -932,3 +932,33 @@ Step 3: share group offsets and deleting share state, 2026-12-28.
     - the sweep removes replaced state and keeps live state;
     - an empty share group survives offset retention.
 
+Step 4: advertised, 2026-12-28.
+
+- `ShareFetch` and `ShareAcknowledge` (v1-2), `DescribeShareGroupOffsets`
+  (v0-1), `AlterShareGroupOffsets` (v0) and `DeleteShareGroupOffsets` (v0)
+  are in `ApiVersions`, and the `CAMUS_SHARE_FETCH_PREVIEW` switch is gone.
+  Share state is logged for every topic, so no acknowledgement is answered
+  from unlogged state.
+- `ApiVersions` reports `share.version`: supported 0-1, finalized 1, with
+  finalized features epoch 0.
+  - Level 1 is share groups. Kafka 4.4.0 finalizes level 2, which adds the
+    dead-letter queue, and Camus has no dead-letter queue.
+  - This settles the step 0 note that said level 2.
+  - The Java share consumer doesn't read the feature; only
+    `Admin.describeFeatures` and `kafka-features.sh` show it.
+  - No other feature is reported.
+- **Acceptance**, `it ecosystem::share_tools_consume_once_and_manage_offsets`
+  (`CAMUS_ECOSYSTEM=1`), with Kafka 4.4.0's tools against a Camus broker:
+  1. `kafka-configs.sh --entity-type groups` sets
+     `share.auto.offset.reset=earliest`.
+  2. Three `kafka-console-share-consumer.sh` processes on a one-partition
+     topic together print each of 30 records exactly once.
+  3. `kafka-share-groups.sh --describe --offsets` describes the group.
+  4. `--reset-offsets --to-earliest --execute` resets it, after which a
+     fresh consumer reads all 30 again.
+  5. `--delete-offsets` succeeds.
+- **Not yet:**
+  - the acceptance run on an `r2` topic;
+  - librdkafka's preview share consumer;
+  - the benchmark against Kafka 4.4.0.
+
