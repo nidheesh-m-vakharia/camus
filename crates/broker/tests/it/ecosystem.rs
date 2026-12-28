@@ -2161,8 +2161,32 @@ fn share_tools_consume_once_and_manage_offsets() -> Res {
     if !enabled() {
         return Ok(());
     }
+    share_tools_case("wal")
+}
+
+/// The same on an `r2` topic, whose share state is logged in the metadata
+/// group. Needs MinIO as well.
+#[test]
+fn share_tools_on_an_r2_topic() -> Res {
+    if !enabled() {
+        return Ok(());
+    }
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        eprintln!("skipping r2 share tools; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    share_tools_case("r2")
+}
+
+fn share_tools_case(durability: &str) -> Res {
     let dir = tempfile::tempdir()?;
-    let (_node, bootstrap) = broker(dir.path());
+    // Kafka's tool refuses `durability.mode`, a Camus-only config, so the
+    // broker's default decides the topic's mode.
+    let node = single(
+        dir.path(),
+        Opts::default().env("CAMUS_DEFAULT_DURABILITY", durability),
+    );
+    let bootstrap = kafka_addr(&node);
     let b = bootstrap.as_str();
     tool(
         "kafka-topics.sh",
@@ -2226,22 +2250,32 @@ fn share_tools_consume_once_and_manage_offsets() -> Res {
     );
     assert!(described.contains("jobs"), "{described}");
 
-    let reset = tool(
-        "kafka-share-groups.sh",
-        &[
-            "--bootstrap-server",
-            b,
-            "--reset-offsets",
-            "--to-earliest",
-            "--execute",
-            "--group",
-            "workers",
-            "--topic",
-            "jobs",
-        ],
-        None,
-        false,
-    );
+    // The CLI refuses unless the group is empty; the consumers left as
+    // they exited.
+    let started = Instant::now();
+    let reset = loop {
+        let reset = tool(
+            "kafka-share-groups.sh",
+            &[
+                "--bootstrap-server",
+                b,
+                "--reset-offsets",
+                "--to-earliest",
+                "--execute",
+                "--group",
+                "workers",
+                "--topic",
+                "jobs",
+            ],
+            None,
+            true,
+        );
+        if !reset.contains("is not empty") || started.elapsed() > Duration::from_secs(90) {
+            break reset;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    eprintln!("the group was empty after {:?}", started.elapsed());
     assert!(!reset.contains("Error"), "{reset}");
     let (mut again, errors) = share_consumers(b, "jobs", "workers", 1)?;
     again.sort();

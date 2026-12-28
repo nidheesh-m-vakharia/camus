@@ -1293,3 +1293,55 @@ fn an_empty_share_group_survives_offset_retention() -> TestResult {
     );
     Ok(())
 }
+
+/// Two librdkafka share consumers on one partition read every record
+/// exactly once between them (ADR 0026).
+#[test]
+fn librdkafka_share_consumers_read_every_record_once() -> TestResult {
+    let python = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/pykafka/bin/python");
+    if !python.is_file() {
+        support::skipped(&format!(
+            "librdkafka share consumer; missing {}",
+            python.display()
+        ));
+        return Ok(());
+    }
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/python/share_roundtrip.py");
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(&dir.path().join("broker"))?;
+    let addr = kafka_addr(&node);
+    let produced: Vec<String> = (0..20).map(|index| format!("rec-{index}")).collect();
+    for value in &produced {
+        assert_eq!(produce(&addr, value).0, 0);
+    }
+    set_group_config(&addr, "share.auto.offset.reset", "earliest")?;
+    let children = (0..2)
+        .map(|_| {
+            std::process::Command::new(&python)
+                .arg(&script)
+                .args([addr.as_str(), TOPIC, GROUP, "20", "8"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut read = Vec::new();
+    let mut errors = String::new();
+    for child in children {
+        let output = child.wait_with_output()?;
+        read.extend(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.starts_with("rec-"))
+                .map(str::to_string),
+        );
+        errors.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    read.sort();
+    let mut want = produced;
+    want.sort();
+    assert_eq!(read, want, "every record exactly once:\n{errors}");
+    Ok(())
+}

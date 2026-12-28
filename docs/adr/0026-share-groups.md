@@ -957,8 +957,22 @@ Step 4: advertised, 2026-12-28.
   4. `--reset-offsets --to-earliest --execute` resets it, after which a
      fresh consumer reads all 30 again.
   5. `--delete-offsets` succeeds.
-- **Not yet:**
-  - the acceptance run on an `r2` topic;
-  - librdkafka's preview share consumer;
-  - the benchmark against Kafka 4.4.0.
+- The same acceptance passes on an `r2` topic
+  (`ecosystem::share_tools_on_an_r2_topic`, with `CAMUS_MINIO=1`). The topic
+  takes its mode from the broker default (`CAMUS_DEFAULT_DURABILITY`),
+  because Kafka's tool refuses `durability.mode`.
+- After the consumers exit, the CLI's reset waits until the group is empty:
+  their leave heartbeats land a few seconds later.
+- **librdkafka.** Its preview share consumer (librdkafka 2.15 and later)
+  passes `it share_fetch::librdkafka_share_consumers_read_every_record_once`:
+  - two consumers, `tests/python/share_roundtrip.py` on confluent-kafka
+    2.16.1 (librdkafka 2.16.0), read each of 20 records exactly once between
+    them;
+  - implicit acknowledgement, a commit, then close;
+  - it uses the same `target/pykafka` venv as the other librdkafka tests,
+    so CI's clients job runs it.
+
+  librdkafka has no RENEW yet, so that path is covered only by the Java
+  client and the raw-protocol tests.
+- **Not yet:** the benchmark against Kafka 4.4.0.
 
