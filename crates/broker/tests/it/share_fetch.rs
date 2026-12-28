@@ -723,3 +723,90 @@ fn r2_acknowledgements_survive_a_restart() -> TestResult {
     );
     Ok(())
 }
+
+/// A transactional batch of `count` records for producer `producer`, from
+/// sequence `sequence`.
+fn txn_batch(
+    count: i32,
+    producer: i64,
+    epoch: i16,
+    sequence: i32,
+) -> Result<bytes::Bytes, Box<dyn std::error::Error>> {
+    use camus_protocol::records::{
+        Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+        NO_PARTITION_LEADER_EPOCH,
+    };
+    let records: Vec<Record> = (0..count)
+        .map(|index| Record {
+            transactional: true,
+            control: false,
+            delete_horizon: false,
+            partition_leader_epoch: NO_PARTITION_LEADER_EPOCH,
+            producer_id: producer,
+            producer_epoch: epoch,
+            sequence: sequence + index,
+            timestamp_type: TimestampType::Creation,
+            offset: i64::from(index),
+            timestamp: 9,
+            key: Some(bytes::Bytes::from_static(b"k")),
+            value: Some(bytes::Bytes::from(format!("v{}", sequence + index))),
+            headers: Default::default(),
+        })
+        .collect();
+    let mut buf = bytes::BytesMut::new();
+    RecordBatchEncoder::encode(
+        &mut buf,
+        &records,
+        &RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        },
+    )?;
+    Ok(buf.freeze())
+}
+
+/// A `read_committed` share group never gets aborted records: their offsets
+/// are archived and left out of `acquired_records`, and only the abort
+/// marker, at the aborted batch's last offset, is acquired for a gap ack.
+#[test]
+fn a_read_committed_group_never_gets_aborted_records() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    set_group_config(&addr, "share.isolation.level", "read_committed")?;
+    let mut a = Member::new(&addr, "member-a");
+    assert_eq!(a.fetch(topic, &[], 0).error_code, 0);
+
+    let mut stream = connect(&addr);
+    let started = crate::txn::init_producer(&mut stream, 1, 60_000, None);
+    assert_eq!(started.error_code, 0);
+    let (producer, epoch) = (started.producer_id.0, started.producer_epoch);
+    // Offset 0 committed, 1..=3 aborted (marker at 3), 4 committed.
+    let mut sequence = 0;
+    for (round, (count, commit)) in [(1, true), (3, false), (1, true)].into_iter().enumerate() {
+        let base = 10 * (i32::try_from(round)? + 1);
+        crate::txn::add_partition(&mut stream, base, producer, epoch);
+        crate::txn::produce(
+            &mut stream,
+            base + 1,
+            txn_batch(count, producer, epoch, sequence)?,
+            producer,
+        );
+        crate::txn::end(&mut stream, base + 2, producer, epoch, commit);
+        sequence += count;
+    }
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let response = a.fetch(topic, &[], 200);
+        got.extend(acquired(&response));
+        if got.iter().any(|(_, last, _)| *last >= 4) {
+            break;
+        }
+    }
+    assert_eq!(got, vec![(0, 0, 1), (3, 4, 1)]);
+    let settled = a.acknowledge(topic, &[(0, 0, ACCEPT), (3, 3, 0), (4, 4, ACCEPT)]);
+    assert_eq!(ack_result(&settled), Some(0));
+    Ok(())
+}

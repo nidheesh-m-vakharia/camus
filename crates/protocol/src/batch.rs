@@ -258,6 +258,15 @@ fn read_ivar(buf: &[u8], at: usize, max_bytes: usize) -> Result<(i64, usize), Ba
     Err(BatchError::Corrupt)
 }
 
+/// Whether the batch at the front of `batch` is a control batch: in a
+/// Camus read, which stores no markers, always an abort marker that
+/// [`abort_marker`] put in place of an aborted batch.
+pub fn is_control(batch: &[u8]) -> bool {
+    batch
+        .get(ATTR_AT..ATTR_AT + 2)
+        .is_some_and(|raw| i16::from_be_bytes([raw[0], raw[1]]) & (1 << 5) != 0)
+}
+
 /// A control batch holding one ABORT marker at the last offset of the batch
 /// at the front of `batch`, with that batch's producer, epoch and timestamp.
 /// Camus stores no markers. A `read_committed` fetch sends this in place of

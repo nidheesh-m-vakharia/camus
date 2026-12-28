@@ -617,3 +617,129 @@ fn acks_below_a_trimmed_start_are_skipped() -> TestResult {
     assert_eq!(partition.start(), 10);
     Ok(())
 }
+
+#[test]
+fn redelivery_is_throttled_near_the_delivery_limit() -> TestResult {
+    let now = Instant::now();
+    let limits = Limits {
+        delivery_limit: 6,
+        ..limits()
+    };
+    let mut partition = SharePartition::new(0);
+    let mut taken = Vec::new();
+    for _ in 0..6 {
+        let got = take(&mut partition, "a", &[(0, 499)], 1000, &limits, now);
+        taken.push(
+            got.iter()
+                .map(|range| (range.last - range.first + 1, range.delivery_count))
+                .collect::<Vec<_>>(),
+        );
+        let held: Vec<AckBatch> = got
+            .iter()
+            .map(|range| ack(range.first, range.last, &[RELEASE]))
+            .collect();
+        acked(&mut partition, "a", &held, &limits, now)?;
+    }
+    // Threshold 3: whole batches up to count 3, then halves, then the last
+    // attempt alone.
+    assert_eq!(
+        taken,
+        vec![
+            vec![(500, 1)],
+            vec![(500, 2)],
+            vec![(500, 3)],
+            vec![(250, 4)],
+            vec![(125, 5)],
+            vec![(1, 6)],
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_throttled_run_waits_behind_records_already_taken() -> TestResult {
+    let now = Instant::now();
+    let limits = Limits {
+        delivery_limit: 6,
+        ..limits()
+    };
+    let mut partition = SharePartition::new(0);
+    // x holds 0..=4 while y takes 5..=9 three times.
+    take(&mut partition, "x", &[(0, 4), (5, 9)], 5, &limits, now);
+    for _ in 0..3 {
+        let got = take(&mut partition, "y", &[(5, 9)], 5, &limits, now);
+        assert_eq!(got.first().map(|range| range.first), Some(5));
+        acked(&mut partition, "y", &[ack(5, 9, &[RELEASE])], &limits, now)?;
+    }
+    acked(&mut partition, "x", &[ack(0, 4, &[RELEASE])], &limits, now)?;
+    // 0..=4 (count 1) is taken; 5..=9 (count 3, the threshold) waits, and
+    // no new records are taken after it.
+    let got = take(
+        &mut partition,
+        "z",
+        &[(0, 4), (5, 9), (10, 14)],
+        100,
+        &limits,
+        now,
+    );
+    assert_eq!(got, vec![range(0, 4, 2)]);
+    assert_eq!(partition.end(), 10, "no new records");
+    Ok(())
+}
+
+#[test]
+fn a_limit_of_two_never_throttles() -> TestResult {
+    let now = Instant::now();
+    let limits = Limits {
+        delivery_limit: 2,
+        ..limits()
+    };
+    let mut partition = SharePartition::new(0);
+    take(&mut partition, "a", &[(0, 99)], 100, &limits, now);
+    acked(&mut partition, "a", &[ack(0, 99, &[RELEASE])], &limits, now)?;
+    assert_eq!(
+        take(&mut partition, "a", &[(0, 99)], 100, &limits, now),
+        vec![range(0, 99, 2)]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_throttle_threshold_is_kafkas() {
+    use camus_share::throttle_limit;
+    assert_eq!([2, 3, 4, 5, 6, 10].map(throttle_limit), [2, 2, 2, 3, 3, 5]);
+}
+
+#[test]
+fn aborted_records_are_archived_and_left_out_of_what_is_acquired() -> TestResult {
+    let now = Instant::now();
+    let mut partition = SharePartition::new(0);
+    // 5..=8 were an aborted transaction: the read shows a hole there and
+    // its abort marker at 9.
+    let got = take(
+        &mut partition,
+        "a",
+        &[(0, 4), (9, 9), (10, 14)],
+        100,
+        &limits(),
+        now,
+    );
+    assert_eq!(got, vec![range(0, 14, 1)]);
+    let kept = partition.archive_aborted("a", &[(5, 8)], got);
+    assert_eq!(kept, vec![range(0, 4, 1), range(9, 14, 1)]);
+    // Settling the rest moves the start past the archived offsets.
+    acked(
+        &mut partition,
+        "a",
+        &[
+            ack(0, 4, &[ACCEPT]),
+            ack(9, 9, &[GAP]),
+            ack(10, 14, &[ACCEPT]),
+        ],
+        &limits(),
+        now,
+    )?;
+    assert_eq!(partition.start(), 15);
+    // Acking an archived offset is refused: it is not this member's.
+    Ok(())
+}

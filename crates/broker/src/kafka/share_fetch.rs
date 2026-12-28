@@ -403,6 +403,28 @@ fn valid_ids(group: &str, member: Option<&StrBytes>) -> Option<String> {
     fits.then_some(member)
 }
 
+/// The aborted ranges in a `read_committed` read: each abort marker, which
+/// takes an aborted batch's last offset, and the hole before it, back to
+/// the previous batch or the read's start. A hole that also spans compacted
+/// offsets holds no records there, so archiving it loses nothing.
+fn aborted_ranges(records: &Bytes, infos: &[batch::BatchInfo], from: i64) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut previous: Option<i64> = None;
+    for info in infos {
+        let raw = records.get(cursor..).unwrap_or_default();
+        if batch::is_control(raw) {
+            let start = previous.map_or(from, |last| last + 1).max(from);
+            if start < info.base_offset {
+                out.push((start, info.base_offset - 1));
+            }
+        }
+        previous = Some(info.last_offset);
+        cursor += info.len;
+    }
+    out
+}
+
 /// The fetched bytes trimmed to the log batches spanning the acquired
 /// offsets (section 4.4); a single batch is returned whole.
 fn slice_records(
@@ -1014,6 +1036,15 @@ impl Kafka {
             &settings.limits,
             Instant::now(),
         );
+        // A read_committed read puts an abort marker at an aborted batch's
+        // last offset and leaves a hole before it: those offsets are
+        // archived, in memory only, and not handed out (section 4.5).
+        let acquired = if settings.isolation == 1 {
+            let aborted = aborted_ranges(&records, &infos, from);
+            state.archive_aborted(member, &aborted, acquired)
+        } else {
+            acquired
+        };
         // Every update queued so far, which may have freed these records.
         let barrier = shared.queued.load(Ordering::Acquire);
         drop(state);
