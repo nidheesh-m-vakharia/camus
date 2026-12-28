@@ -886,12 +886,40 @@ Step 3: share group offsets and deleting share state, 2026-12-28.
   - All three are gated by `capability/sweeps-share-state/{node}`.
   - `camus_share_logged_partitions` and `camus_share_swept_partitions_total`
     show it working.
+- **After review:**
+  - A share group never expires with offset retention. It has no committed
+    offsets, and its record holds its incarnation, as Kafka's share groups
+    don't expire. Before this, an empty group lost its record after a
+    retention pass and came back under a new incarnation, losing its
+    position.
+  - A share fetch for a group with no share group record answers
+    `LEADER_NOT_AVAILABLE`, which clients retry. Kafka initializes a
+    share-partition only once its group coordinator has. This keeps a
+    broker whose metadata lags from building state under a group it hasn't
+    seen yet. State for a group with no record is stale, so the sweep
+    clears it.
+  - Alter and delete write metadata `ShareReset` (position 47). It bumps
+    each partition's reset epoch at apply, so concurrent resets never share
+    an epoch, and it is refused if the group's incarnation changed.
+    Emptiness is still checked against the coordinator just before.
+  - An alter to `-1` means `share.auto.offset.reset`, Kafka's
+    "uninitialized".
+  - Stale share-partitions no longer publish summaries, so an old owner
+    can't overwrite the current one's.
+  - The sweep pages its scans and offers only keys that look stale locally.
+    The apply judges each again.
+  - Summary rows are bounded by the share-partitions their owners hold, at
+    most 1,000 per broker. Reset rows are bounded by the partitions an alter
+    or delete names, and the sweep removes those of deleted groups and
+    topics.
+  - Upgrading from a release before step 3 discards preview share state:
+    it was logged under the plain group name.
 - All three offset APIs are served only under the preview, until the
   advertising step.
 - **Tests:**
   - metadata:
-    - stale judging across topics, incarnations and resets;
-    - log positions 45 and 46 are pinned.
+    - stale judging across topics, incarnations, resets and deleted groups;
+    - log positions 45, 46 and 47 are pinned.
   - WAL: log position 8 is pinned.
   - `it share_fetch::`:
     - describe reports the start and lag;
@@ -901,5 +929,6 @@ Step 3: share group offsets and deleting share state, 2026-12-28.
     - delete restarts at the reset policy, and refuses a topic with no
       state;
     - a group created again starts fresh;
-    - the sweep removes replaced state and keeps live state.
+    - the sweep removes replaced state and keeps live state;
+    - an empty share group survives offset retention.
 

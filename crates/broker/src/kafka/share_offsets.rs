@@ -14,7 +14,7 @@
 
 use bytes::Bytes;
 use camus_metadata::share_state::{self, ResetRow, SummaryRow};
-use camus_metadata::{groups, Command, Topic};
+use camus_metadata::{Command, Topic};
 use camus_protocol::messages::alter_share_group_offsets_response::{
     AlterShareGroupOffsetsResponsePartition, AlterShareGroupOffsetsResponseTopic,
 };
@@ -38,6 +38,8 @@ const COORDINATOR_NOT_AVAILABLE: i16 = 15;
 const INVALID_GROUP_ID: i16 = 24;
 const NON_EMPTY_GROUP: i16 = 68;
 const GROUP_ID_NOT_FOUND: i16 = 69;
+/// Kafka's message for `UNKNOWN_TOPIC_OR_PARTITION`.
+const UNKNOWN_TOPIC_MESSAGE: &str = "This server does not host this topic-partition.";
 
 fn text(value: &str) -> StrBytes {
     StrBytes::from_string(value.to_string())
@@ -54,14 +56,11 @@ struct Described {
 }
 
 impl Kafka {
-    /// A share group's incarnation as stored: `0` when there is no record.
-    fn share_incarnation(&self, group: &str) -> u64 {
-        self.node
-            .read_local(&groups::group_key(group))
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<groups::GroupRecord>(&raw).ok())
-            .map_or(0, |record| record.incarnation)
+    /// A share group's incarnation as stored, or `None` without a share
+    /// group record.
+    fn share_incarnation(&self, group: &str) -> Option<u64> {
+        let read = |key: &str| self.node.read_local(key).map_err(|err| err.to_string());
+        share_state::incarnation_of(&read, group).ok().flatten()
     }
 
     /// A partition's reset row for this incarnation of `group`, if any.
@@ -100,7 +99,9 @@ impl Kafka {
     /// group has no state there, else the start and
     /// `high watermark - start - completed`.
     fn share_described(&self, group: &str, topic: &Topic, partition: i32) -> Described {
-        let incarnation = self.share_incarnation(group);
+        let Some(incarnation) = self.share_incarnation(group) else {
+            return Described { start: -1, lag: -1 };
+        };
         let reset = self.share_reset(group, topic, partition, incarnation);
         let log_group =
             share_state::log_group(group, incarnation, reset.map_or(0, |row| row.epoch));
@@ -185,7 +186,8 @@ impl Kafka {
                                 .with_start_offset(-1)
                                 .with_leader_epoch(-1)
                                 .with_lag(-1)
-                                .with_error_code(auth::TOPIC_FAILED),
+                                .with_error_code(auth::TOPIC_FAILED)
+                                .with_error_message(Some(text("Topic authorization failed."))),
                         );
                     }
                     response_topic(&mut out, row);
@@ -211,6 +213,9 @@ impl Kafka {
                         })
                         .collect()
                 });
+                if !listed && indexes.is_empty() {
+                    continue;
+                }
                 for partition in indexes {
                     let described = if partition >= 0 && partition < topic.partitions {
                         self.share_described(&group, &topic, partition)
@@ -277,38 +282,29 @@ impl Kafka {
             frame_of(version, header.correlation_id, &response)
         };
         let group = request.group_id.0.to_string();
-        // Kafka's order: the group ACL (READ), the group id, the coordinator.
+        // Kafka's order: the group ACL (READ), then the coordinator, which
+        // checks it is active before the group id.
         if !self.allows(caller, auth::GROUP, &group, auth::READ) {
             return refuse(auth::GROUP_FAILED, None);
-        }
-        if group.is_empty() {
-            return refuse(INVALID_GROUP_ID, None);
         }
         if let Err(code) = self.coordinating().await {
             return refuse(code, None);
         }
-        // Gets or creates the group, as Kafka does.
-        let (incarnation, members) = match self.coordinator.share_offsets_group(&group, true).await
-        {
-            Ok(found) => found,
-            Err(GROUP_ID_NOT_FOUND) => {
-                return refuse(
-                    GROUP_ID_NOT_FOUND,
-                    Some(format!("Group {group} is not a share group.")),
-                );
-            }
-            Err(code) => return refuse(code, None),
-        };
-        if members > 0 {
-            return refuse(NON_EMPTY_GROUP, None);
+        if group.is_empty() {
+            return refuse(INVALID_GROUP_ID, None);
         }
+        if !super::SHARE_SWEEPS.load(std::sync::atomic::Ordering::Acquire) {
+            return refuse(COORDINATOR_NOT_AVAILABLE, None);
+        }
+        // Topics are checked first, as KafkaApis does, and only valid
+        // partitions go on to the group.
         let mut response = AlterShareGroupOffsetsResponse::default();
-        let mut commands = Vec::new();
+        let mut entries: Vec<(String, i32, Option<i64>)> = Vec::new();
         for wanted in &request.topics {
             let name = wanted.topic_name.0.to_string();
             let mut row = AlterShareGroupOffsetsResponseTopic::default()
                 .with_topic_name(wanted.topic_name.clone());
-            let refused = |code: i16| {
+            let refused = |code: i16, message: &str| {
                 wanted
                     .partitions
                     .iter()
@@ -316,16 +312,17 @@ impl Kafka {
                         AlterShareGroupOffsetsResponsePartition::default()
                             .with_partition_index(partition.partition_index)
                             .with_error_code(code)
+                            .with_error_message(Some(text(message)))
                     })
                     .collect()
             };
             if !self.allows(caller, auth::TOPIC, &name, auth::READ) {
-                row.partitions = refused(auth::TOPIC_FAILED);
+                row.partitions = refused(auth::TOPIC_FAILED, "Topic authorization failed.");
                 response.responses.push(row);
                 continue;
             }
             let Some(topic) = self.topic(&name) else {
-                row.partitions = refused(UNKNOWN_TOPIC_OR_PARTITION);
+                row.partitions = refused(UNKNOWN_TOPIC_OR_PARTITION, UNKNOWN_TOPIC_MESSAGE);
                 response.responses.push(row);
                 continue;
             };
@@ -336,24 +333,65 @@ impl Kafka {
                     AlterShareGroupOffsetsResponsePartition::default().with_partition_index(index);
                 if index < 0 || index >= topic.partitions {
                     result.error_code = UNKNOWN_TOPIC_OR_PARTITION;
+                    result.error_message = Some(text(UNKNOWN_TOPIC_MESSAGE));
                 } else {
-                    // Kafka does not check the start offset either.
-                    commands.extend(self.share_reset_commands(
-                        &group,
-                        &topic,
-                        index,
-                        incarnation,
-                        Some(partition.start_offset),
-                    ));
+                    // Kafka does not check the start offset either; -1 means
+                    // the reset policy.
+                    entries.push((topic.id.clone(), index, Some(partition.start_offset)));
                 }
                 row.partitions.push(result);
             }
             response.responses.push(row);
         }
-        if !commands.is_empty() && self.node.apply(Command::Batch(commands)).await.is_err() {
-            return refuse(COORDINATOR_NOT_AVAILABLE, None);
+        if entries.is_empty() {
+            return frame_of(version, header.correlation_id, &response);
         }
-        frame_of(version, header.correlation_id, &response)
+        // Gets or creates the group, as Kafka does.
+        let incarnation = match self.share_offsets_target(&group, true).await {
+            Ok(incarnation) => incarnation,
+            Err((code, message)) => return refuse(code, message),
+        };
+        let command = Command::ShareReset {
+            group,
+            incarnation,
+            entries,
+        };
+        match self.node.apply(command).await {
+            Ok(applied) if applied.error_code == 0 => {
+                frame_of(version, header.correlation_id, &response)
+            }
+            _ => refuse(COORDINATOR_NOT_AVAILABLE, None),
+        }
+    }
+
+    /// The group the offset APIs act on: its incarnation, once it is an
+    /// empty share group. With `create`, a missing group is created.
+    async fn share_offsets_target(
+        &self,
+        group: &str,
+        create: bool,
+    ) -> Result<u64, (i16, Option<String>)> {
+        match self.coordinator.share_offsets_group(group, create).await {
+            Ok((_, members)) if members > 0 => Err((
+                NON_EMPTY_GROUP,
+                Some(format!("Group {group} is not empty.")),
+            )),
+            Ok((incarnation, _)) => Ok(incarnation),
+            Err(GROUP_ID_NOT_FOUND) => {
+                let message = if self
+                    .coordinator
+                    .list()
+                    .iter()
+                    .any(|listed| listed.id == group)
+                {
+                    format!("Group {group} is not a share group.")
+                } else {
+                    format!("Group {group} not found.")
+                };
+                Err((GROUP_ID_NOT_FOUND, Some(message)))
+            }
+            Err(code) => Err((code, None)),
+        }
     }
 
     pub(super) async fn delete_share_group_offsets(
@@ -366,42 +404,44 @@ impl Kafka {
         let Ok(request) = DeleteShareGroupOffsetsRequest::decode(buf, version) else {
             return Reply::Close;
         };
-        let refuse = |code: i16| {
+        let refuse = |code: i16, message: Option<String>| {
             let mut response = DeleteShareGroupOffsetsResponse::default();
             response.error_code = code;
+            response.error_message = message.map(StrBytes::from_string);
             frame_of(version, header.correlation_id, &response)
         };
         let group = request.group_id.0.to_string();
         if !self.allows(caller, auth::GROUP, &group, auth::DELETE) {
-            return refuse(auth::GROUP_FAILED);
-        }
-        if group.is_empty() {
-            return refuse(INVALID_GROUP_ID);
+            return refuse(auth::GROUP_FAILED, None);
         }
         if let Err(code) = self.coordinating().await {
-            return refuse(code);
+            return refuse(code, None);
         }
-        let (incarnation, members) = match self.coordinator.share_offsets_group(&group, false).await
-        {
-            Ok(found) => found,
-            Err(code) => return refuse(code),
+        if group.is_empty() {
+            return refuse(INVALID_GROUP_ID, None);
+        }
+        if !super::SHARE_SWEEPS.load(std::sync::atomic::Ordering::Acquire) {
+            return refuse(COORDINATOR_NOT_AVAILABLE, None);
+        }
+        let incarnation = match self.share_offsets_target(&group, false).await {
+            Ok(incarnation) => incarnation,
+            Err((code, message)) => return refuse(code, message),
         };
-        if members > 0 {
-            return refuse(NON_EMPTY_GROUP);
-        }
         let mut response = DeleteShareGroupOffsetsResponse::default();
-        let mut commands = Vec::new();
+        let mut entries: Vec<(String, i32, Option<i64>)> = Vec::new();
         for wanted in &request.topics {
             let name = wanted.topic_name.0.to_string();
             let mut row = DeleteShareGroupOffsetsResponseTopic::default()
                 .with_topic_name(wanted.topic_name.clone());
             if !self.allows(caller, auth::TOPIC, &name, auth::READ) {
                 row.error_code = auth::TOPIC_FAILED;
+                row.error_message = Some(text("Topic authorization failed."));
                 response.responses.push(row);
                 continue;
             }
             let Some(topic) = self.topic(&name) else {
                 row.error_code = UNKNOWN_TOPIC_OR_PARTITION;
+                row.error_message = Some(text(UNKNOWN_TOPIC_MESSAGE));
                 response.responses.push(row);
                 continue;
             };
@@ -414,55 +454,24 @@ impl Kafka {
                 response.responses.push(row);
                 continue;
             }
-            for partition in 0..topic.partitions {
-                commands.extend(self.share_reset_commands(
-                    &group,
-                    &topic,
-                    partition,
-                    incarnation,
-                    None,
-                ));
-            }
+            entries
+                .extend((0..topic.partitions).map(|partition| (topic.id.clone(), partition, None)));
             response.responses.push(row);
         }
-        if !commands.is_empty() && self.node.apply(Command::Batch(commands)).await.is_err() {
-            return refuse(COORDINATOR_NOT_AVAILABLE);
+        if entries.is_empty() {
+            return frame_of(version, header.correlation_id, &response);
         }
-        frame_of(version, header.correlation_id, &response)
-    }
-
-    /// The metadata writes that reset one share-partition: its reset row
-    /// with the next epoch and `start`, and its summary row gone, since it
-    /// describes the state being replaced.
-    fn share_reset_commands(
-        &self,
-        group: &str,
-        topic: &Topic,
-        partition: i32,
-        incarnation: u64,
-        start: Option<i64>,
-    ) -> Vec<Command> {
-        let epoch = self
-            .share_reset(group, topic, partition, incarnation)
-            .map_or(0, |row| row.epoch)
-            .saturating_add(1);
-        let row = ResetRow {
-            epoch,
-            start,
+        let command = Command::ShareReset {
+            group,
             incarnation,
+            entries,
         };
-        let Ok(value) = serde_json::to_string(&row) else {
-            return Vec::new();
-        };
-        vec![
-            Command::Put {
-                key: share_state::reset_key(group, &topic.id, partition),
-                value,
-            },
-            Command::Delete {
-                key: share_state::summary_key(group, &topic.id, partition),
-            },
-        ]
+        match self.node.apply(command).await {
+            Ok(applied) if applied.error_code == 0 => {
+                frame_of(version, header.correlation_id, &response)
+            }
+            _ => refuse(COORDINATOR_NOT_AVAILABLE, None),
+        }
     }
 }
 

@@ -2020,10 +2020,18 @@ impl Kafka {
             return;
         };
         let now = txn::now_ms();
-        for (key, _) in rows {
+        for (key, raw) in rows {
             let Some(group) = camus_metadata::groups::group_from_key(&key) else {
                 continue;
             };
+            // A share group has no committed offsets, and its record holds
+            // the incarnation its share state is logged under (ADR 0026):
+            // it never expires, as in Kafka.
+            let share = serde_json::from_str::<camus_metadata::groups::GroupRecord>(&raw)
+                .is_ok_and(|record| record.kind == "share");
+            if share {
+                continue;
+            }
             let applied = self
                 .node
                 .group_write(Command::ExpireOffsets {

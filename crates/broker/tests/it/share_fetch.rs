@@ -97,12 +97,27 @@ struct Member {
 }
 
 impl Member {
+    /// A member that has joined `workers` with a share heartbeat, as a share
+    /// consumer does before it fetches: the group must exist.
     fn new(addr: &str, id: &'static str) -> Self {
+        let _ = heartbeat(addr, id, 0);
+        Self::unjoined(addr, id)
+    }
+
+    /// A member that has not joined: for brokers where share groups are not
+    /// served yet.
+    fn unjoined(addr: &str, id: &'static str) -> Self {
         Self {
             stream: connect(addr),
             id,
             epoch: 0,
         }
+    }
+
+    /// Leave `workers`, so the group can be empty.
+    fn leave(&self, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(heartbeat(addr, self.id, -1)?, 0);
+        Ok(())
     }
 
     /// `ShareFetch` v1 on partition 0, carrying `acks`, waiting up to
@@ -481,6 +496,7 @@ fn an_unknown_topic_does_not_end_the_wait() -> TestResult {
     let node = logged_single(dir.path())?;
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
+    assert_eq!(heartbeat(&addr, "member-a", 0)?, 0);
     let mut stream = connect(&addr);
     let unknown = Uuid::from_u128(42);
     let request = ShareFetchRequest::default()
@@ -617,6 +633,7 @@ fn settle_three(addr: &str, topic: Uuid) -> TestResult {
     );
     let acked = a.acknowledge(topic, &[(0, 0, ACCEPT), (1, 1, RELEASE), (2, 2, REJECT)]);
     assert_eq!((acked.error_code, ack_result(&acked)), (0, Some(0)));
+    a.leave(addr)?;
     Ok(())
 }
 
@@ -696,7 +713,7 @@ fn a_wal_topic_is_refused_until_its_shard_logs_share_updates() -> TestResult {
     );
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
-    let mut a = Member::new(&addr, "member-a");
+    let mut a = Member::unjoined(&addr, "member-a");
     let response = a.fetch(topic, &[], 0);
     assert_eq!(response.error_code, 0);
     let code = response
@@ -897,7 +914,7 @@ fn an_r2_topic_is_refused_until_metadata_logs_share_updates() -> TestResult {
     let addr = kafka_addr(&node);
     create_topic(&addr, "r2");
     let topic = topic_id(&addr)?;
-    let mut a = Member::new(&addr, "member-a");
+    let mut a = Member::unjoined(&addr, "member-a");
     let response = a.fetch(topic, &[], 0);
     assert_eq!(response.error_code, 0);
     let code = response
@@ -1163,9 +1180,9 @@ fn a_share_group_created_again_starts_fresh() -> TestResult {
     let addr = kafka_addr(&node);
     let topic = topic_id(&addr)?;
     assert_eq!(heartbeat(&addr, "member-a", 0)?, 0);
+    assert_eq!(heartbeat(&addr, "member-a", -1)?, 0);
     set_group_config(&addr, "share.auto.offset.reset", "earliest")?;
     settle_three(&addr, topic)?;
-    assert_eq!(heartbeat(&addr, "member-a", -1)?, 0);
     let mut stream = connect(&addr);
     send(
         &mut stream,
@@ -1240,5 +1257,33 @@ fn the_sweep_removes_replaced_share_state() -> TestResult {
     // The replaced state goes; the live state stays.
     wait_gauge_at(&node, "camus_share_swept_partitions_total", 1)?;
     wait_gauge_at(&node, "camus_share_logged_partitions", 1)?;
+    Ok(())
+}
+
+/// An empty share group keeps its position past offset retention: it has no
+/// committed offsets, and its record holds the incarnation its state is
+/// logged under, so it never expires, as in Kafka.
+#[test]
+fn an_empty_share_group_survives_offset_retention() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = single(
+        dir.path(),
+        preview()
+            .env("CAMUS_OFFSETS_RETENTION_MS", "300")
+            .env("CAMUS_OFFSETS_RETENTION_CHECK_INTERVAL_MS", "100"),
+    );
+    wait_share_logging(&node)?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    set_group_config(&addr, "share.auto.offset.reset", "earliest")?;
+    settle_three(&addr, topic)?;
+    // Several retention passes with the group empty.
+    std::thread::sleep(Duration::from_secs(2));
+    let mut c = Member::new(&addr, "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(10))?,
+        vec![(1, 1, 2)],
+        "only the released record, as before"
+    );
     Ok(())
 }

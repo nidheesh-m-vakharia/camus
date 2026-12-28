@@ -640,12 +640,13 @@ impl Kafka {
         topic: &Topic,
         partition: i32,
     ) -> Result<(String, Option<i64>), i16> {
-        let incarnation = self
-            .node
-            .read_local(&camus_metadata::groups::group_key(group))
+        // No share group record, or one this broker has not applied yet: no
+        // state is built, as Kafka initializes a share-partition only once
+        // its group coordinator has. Clients retry.
+        let read = |key: &str| self.node.read_local(key).map_err(|err| err.to_string());
+        let incarnation = share_state::incarnation_of(&read, group)
             .map_err(|_| LEADER_NOT_AVAILABLE)?
-            .and_then(|raw| serde_json::from_str::<camus_metadata::groups::GroupRecord>(&raw).ok())
-            .map_or(0, |record| record.incarnation);
+            .ok_or(LEADER_NOT_AVAILABLE)?;
         // A reset row written for an earlier group of this name is ignored.
         let reset = self
             .node
@@ -654,9 +655,10 @@ impl Kafka {
             .and_then(|raw| serde_json::from_str::<share_state::ResetRow>(&raw).ok())
             .filter(|row| row.incarnation == incarnation)
             .unwrap_or_default();
+        // A start of -1 is Kafka's "uninitialized": the reset policy.
         Ok((
             share_state::log_group(group, incarnation, reset.epoch),
-            reset.start,
+            reset.start.filter(|start| *start >= 0),
         ))
     }
 
@@ -1281,7 +1283,15 @@ impl Kafka {
         };
         let mut rows = Vec::new();
         for ((group, topic_id, partition), entry) in entries {
-            if entry.failed() {
+            let Some(topic) = self
+                .topic_name_by_id(&topic_id)
+                .and_then(|name| self.topic(&name))
+            else {
+                continue;
+            };
+            // Stale state, after a leader change or a reset, must not
+            // overwrite the current owner's summary.
+            if !self.share_current(&entry, &group, &topic, partition) {
                 continue;
             }
             let Ok(state) = entry.state.try_lock() else {
@@ -1289,12 +1299,6 @@ impl Kafka {
             };
             let (start, completed) = (state.start(), state.completed());
             drop(state);
-            let Some(topic) = self
-                .topic_name_by_id(&topic_id)
-                .and_then(|name| self.topic(&name))
-            else {
-                continue;
-            };
             let high_watermark = self
                 .partition_state(&topic, partition)
                 .map_or(0, |part| part.next_offset)
@@ -1346,24 +1350,43 @@ impl Kafka {
         if !SHARE_SWEEPS.load(Ordering::Acquire) {
             return;
         }
+        let read = |key: &str| self.node.read_local(key).map_err(|err| err.to_string());
         if self.leader() {
-            let mut keys = Vec::new();
+            // Paged, and only keys that look stale here are offered: the
+            // apply judges each again at its point in the log.
             for prefix in ["share/", "share-summary/", "share-reset/"] {
-                keys.extend(
-                    self.node
-                        .scan_local(prefix)
-                        .unwrap_or_default()
+                let end = format!("{prefix}\u{10ffff}");
+                let mut from = prefix.to_string();
+                loop {
+                    let page = self
+                        .node
+                        .scan_range_local(&from, &end, SWEEP_BATCH)
+                        .unwrap_or_default();
+                    let full = page.len() == SWEEP_BATCH;
+                    if let Some((last, _)) = page.last() {
+                        from = format!("{last}\u{0}");
+                    }
+                    let keys: Vec<String> = page
                         .into_iter()
-                        .map(|(key, _)| key),
-                );
-            }
-            for chunk in keys.chunks(SWEEP_BATCH) {
-                let _ = self
-                    .node
-                    .apply(camus_metadata::Command::ShareDrop {
-                        keys: chunk.to_vec(),
-                    })
-                    .await;
+                        .map(|(key, _)| key)
+                        .filter(|key| {
+                            share_state::drop_stale(&read, std::slice::from_ref(key)).is_ok_and(
+                                |outcome| {
+                                    matches!(outcome, share_state::Outcome::Change { ref del, .. } if !del.is_empty())
+                                },
+                            )
+                        })
+                        .collect();
+                    if !keys.is_empty() {
+                        let _ = self
+                            .node
+                            .apply(camus_metadata::Command::ShareDrop { keys })
+                            .await;
+                    }
+                    if !full {
+                        break;
+                    }
+                }
             }
         }
         let mut rows = 0u64;
@@ -1373,7 +1396,20 @@ impl Kafka {
             }
             let keys = shard.share_keys();
             rows += keys.len() as u64;
-            for chunk in keys.chunks(SWEEP_BATCH) {
+            // Only keys that look stale on this replica are sent to be judged.
+            let suspects: Vec<_> = keys
+                .into_iter()
+                .filter(|(_, topic_id, partition, log_group)| {
+                    share_state::stale(
+                        &read,
+                        &Uuid::from_bytes(*topic_id).to_string(),
+                        *partition,
+                        log_group,
+                    )
+                    .unwrap_or(false)
+                })
+                .collect();
+            for chunk in suspects.chunks(SWEEP_BATCH) {
                 let candidates: Vec<(String, i32, String)> = chunk
                     .iter()
                     .map(|(_, topic_id, partition, log_group)| {

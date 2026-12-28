@@ -157,7 +157,10 @@ Describe reads summaries that share-partition owners publish every 2
 seconds, so it can lag the live state by that much; Kafka's persisted start
 also lags by one write. Alter on a group that does not exist creates it, as
 in Kafka, and its emptiness is checked against the coordinator just before
-the write, not atomically with it. Without the preview, a share consumer joins and is described, but
+the write, not atomically with it. A share fetch for a group that has not
+joined with `ShareGroupHeartbeat` answers `LEADER_NOT_AVAILABLE`, which
+clients retry. Upgrading from a release before ADR 0026 step 3 discards
+preview share state. Without the preview, a share consumer joins and is described, but
 reads nothing.
 Group configs (`DescribeConfigs`, `IncrementalAlterConfigs`, and
 `AlterConfigs` on a group resource) cover the share configs Camus honors:

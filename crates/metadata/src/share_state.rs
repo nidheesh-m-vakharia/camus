@@ -3,7 +3,7 @@
 //! `share/{topic id}/{partition}/{group}`, as JSON. On disk in the state
 //! machine, and in snapshots with every other key.
 
-use crate::catalog::Outcome;
+pub use crate::catalog::Outcome;
 
 /// The term a stale share update applies with: never a real term.
 pub const STALE_TERM: u64 = u64::MAX;
@@ -141,25 +141,41 @@ pub fn parse_log_group(log_group: &str) -> Option<(&str, u64, u32)> {
 }
 
 /// The log group `group`'s state on a partition is logged under now.
+/// A share group's incarnation, or `None` when it has no share group record:
+/// a group that never existed or was deleted has no live share state.
+pub fn incarnation_of(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    group: &str,
+) -> Result<Option<u64>, String> {
+    Ok(get(&crate::groups::group_key(group))?
+        .and_then(|raw| serde_json::from_str::<crate::groups::GroupRecord>(&raw).ok())
+        .filter(|record| record.kind == "share")
+        .map(|record| record.incarnation))
+}
+
+/// The log group `group`'s state on a partition is logged under now, or
+/// `None` when the group has no share group record.
 fn current_log_group(
     get: &dyn Fn(&str) -> Result<Option<String>, String>,
     group: &str,
     topic_id: &str,
     partition: i32,
-) -> Result<String, String> {
-    let incarnation = get(&crate::groups::group_key(group))?
-        .and_then(|raw| serde_json::from_str::<crate::groups::GroupRecord>(&raw).ok())
-        .map_or(0, |record| record.incarnation);
+) -> Result<Option<String>, String> {
+    let Some(incarnation) = incarnation_of(get, group)? else {
+        return Ok(None);
+    };
     let epoch = get(&reset_key(group, topic_id, partition))?
         .and_then(|raw| serde_json::from_str::<ResetRow>(&raw).ok())
         .filter(|row| row.incarnation == incarnation)
         .map_or(0, |row| row.epoch);
-    Ok(log_group(group, incarnation, epoch))
+    Ok(Some(log_group(group, incarnation, epoch)))
 }
 
 /// Whether share state logged as `topic_id`, `partition`, `log_group` is
-/// stale: its topic is gone, or its group was created again or reset since.
-/// Generations only move forward, so stale state never becomes live again.
+/// stale: its topic is gone, its group has no share group record, or the
+/// group was created again or reset since. A share group never loses its
+/// record while it exists (it does not expire), and a group created again
+/// takes a fresh incarnation, so stale state never becomes live again.
 pub fn stale(
     get: &dyn Fn(&str) -> Result<Option<String>, String>,
     topic_id: &str,
@@ -172,7 +188,7 @@ pub fn stale(
     let Some((group, ..)) = parse_log_group(log_group) else {
         return Ok(true);
     };
-    Ok(current_log_group(get, group, topic_id, partition)? != log_group)
+    Ok(current_log_group(get, group, topic_id, partition)?.as_deref() != Some(log_group))
 }
 
 /// Apply one `ShareDrop`: remove the metadata share rows among `keys` that
@@ -224,13 +240,8 @@ pub fn drop_stale(
                     let topic_id = parts.next();
                     match (group, topic_id) {
                         (Some(group), Some(topic_id)) => {
-                            let incarnation = get(&crate::groups::group_key(&group))?
-                                .and_then(|raw| {
-                                    serde_json::from_str::<crate::groups::GroupRecord>(&raw).ok()
-                                })
-                                .map_or(0, |record| record.incarnation);
                             get(&format!("id/{topic_id}"))?.is_none()
-                                || row.incarnation != incarnation
+                                || incarnation_of(get, &group)? != Some(row.incarnation)
                         }
                         _ => false,
                     }
@@ -253,6 +264,46 @@ pub fn drop_stale(
             COUNT_KEY.to_string(),
             count.saturating_sub(dropped_rows).to_string(),
         ));
+    }
+    Ok(Outcome::Change {
+        put,
+        del,
+        value: None,
+    })
+}
+
+/// Apply one `ShareReset` (ADR 0026, step 3): for each `(topic id,
+/// partition, start)`, the next reset epoch, read and bumped here so two
+/// resets never take the same one, with `start`, and the partition's summary
+/// row removed. Refused when the group's incarnation is not `incarnation`.
+pub fn reset(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    group: &str,
+    incarnation: u64,
+    entries: &[(String, i32, Option<i64>)],
+) -> Result<Outcome, String> {
+    if incarnation_of(get, group)? != Some(incarnation) {
+        return Ok(Outcome::Reject(REFUSED));
+    }
+    let mut put = Vec::with_capacity(entries.len());
+    let mut del = Vec::with_capacity(entries.len());
+    for (topic_id, partition, start) in entries {
+        let key = reset_key(group, topic_id, *partition);
+        let epoch = get(&key)?
+            .and_then(|raw| serde_json::from_str::<ResetRow>(&raw).ok())
+            .filter(|row| row.incarnation == incarnation)
+            .map_or(0, |row| row.epoch)
+            .saturating_add(1);
+        let row = ResetRow {
+            epoch,
+            start: start.filter(|start| *start >= 0),
+            incarnation,
+        };
+        put.push((
+            key,
+            serde_json::to_string(&row).map_err(|err| err.to_string())?,
+        ));
+        del.push(summary_key(group, topic_id, *partition));
     }
     Ok(Outcome::Change {
         put,
@@ -363,6 +414,7 @@ mod tests {
         kv.insert("id/t".into(), "orders".into());
         let record = crate::groups::GroupRecord {
             incarnation: 7,
+            kind: "share".into(),
             ..Default::default()
         };
         kv.insert(
@@ -393,6 +445,16 @@ mod tests {
             "the state before the reset"
         );
         assert!(!judge(&kv, &log_group("g", 7, 1))?);
+        // The group is deleted: nothing of it is live.
+        let saved = kv.remove(&crate::groups::group_key("g"));
+        assert!(judge(&kv, &log_group("g", 7, 1))?);
+        assert!(
+            judge(&kv, &log_group("g", 0, 0))?,
+            "no record, no live state"
+        );
+        if let Some(saved) = saved {
+            kv.insert(crate::groups::group_key("g"), saved);
+        }
         // The topic is deleted.
         kv.remove("id/t");
         assert!(judge(&kv, &log_group("g", 7, 1))?);

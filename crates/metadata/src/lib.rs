@@ -504,6 +504,19 @@ pub enum Command {
         /// Candidate keys.
         keys: Vec<(String, i32, String)>,
     },
+    /// Reset share-partitions' state (`AlterShareGroupOffsets`,
+    /// `DeleteShareGroupOffsets`; ADR 0026, step 3): each `(topic id,
+    /// partition, start)` takes the next reset epoch, bumped at apply, and a
+    /// `start` of `None` (or `-1`) means `share.auto.offset.reset`. Refused
+    /// unless the group is still at `incarnation`.
+    ShareReset {
+        /// Share group.
+        group: String,
+        /// Its incarnation when the request was checked.
+        incarnation: u64,
+        /// The partitions to reset.
+        entries: Vec<(String, i32, Option<i64>)>,
+    },
 }
 
 impl Command {
@@ -1122,6 +1135,12 @@ mod command_tests {
         assert_eq!(first(&drop)?, 45);
         let stale = Command::ShareStale { keys: Vec::new() };
         assert_eq!(first(&stale)?, 46);
+        let reset = Command::ShareReset {
+            group: "g".into(),
+            incarnation: 1,
+            entries: Vec::new(),
+        };
+        assert_eq!(first(&reset)?, 47);
         Ok(())
     }
 }
