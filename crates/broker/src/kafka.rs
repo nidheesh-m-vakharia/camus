@@ -63,6 +63,8 @@ mod share_fetch;
 mod txn;
 
 pub use share::SHARE_GROUPS;
+pub use share_fetch::metrics as share_metrics;
+pub use share_fetch::SHARE_META_LOG;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};

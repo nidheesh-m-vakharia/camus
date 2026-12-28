@@ -17,7 +17,8 @@ partition leader. ADR 0026; Kafka 4.4.0's rules, with citations, are in
   logged change set. `restore` rebuilds a share-partition from it with
   nothing acquired, as Kafka does after a failover.
 - State is runs of offsets, never one entry per offset. Runs split only
-  where a request names an offset. A share-partition holds at most
+  where a request names an offset, or around aborted ranges a
+  `read_committed` fetch archives. A share-partition holds at most
   `max_runs` runs of about 64 bytes; an ack past that is refused. Sessions
   are capped by count and by partitions per session. The broker caps how
   many share-partitions exist.

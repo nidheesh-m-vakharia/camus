@@ -330,6 +330,8 @@ impl SharePartition {
 
         let low = from.max(first.base);
         let high = slice_last.min(self.end - 1);
+        // Set when throttling ends this acquisition early.
+        let mut throttled = false;
         if low <= high {
             self.split(low);
             self.split(high + 1);
@@ -339,13 +341,59 @@ impl SharePartition {
                 .filter(|(_, run)| run.state == RecordState::Available)
                 .map(|(offset, _)| *offset)
                 .collect();
+            let throttle = throttle_limit(limits.delivery_limit);
             for offset in available {
                 if left == 0 {
                     break;
                 }
-                let Some(len) = self.runs.get(&offset).map(|run| run.last - offset + 1) else {
+                let Some((len, count)) = self
+                    .runs
+                    .get(&offset)
+                    .map(|run| (run.last - offset + 1, run.count))
+                else {
                     continue;
                 };
+                // Throttling near the delivery limit (3.9), so one poison
+                // record does not take its whole batch to the limit with it.
+                // A record on its last attempt goes alone; a run at or past
+                // the threshold goes alone, halved each attempt. Either ends
+                // this acquisition, new records included.
+                let last_attempt =
+                    limits.delivery_limit > 2 && count == limits.delivery_limit.saturating_sub(1);
+                if last_attempt || count >= throttle {
+                    throttled = true;
+                    if !out.is_empty() {
+                        break;
+                    }
+                    let batch = batches
+                        .iter()
+                        .find(|batch| batch.base <= offset && offset <= batch.last);
+                    let cap = if last_attempt {
+                        1
+                    } else {
+                        let size = batch.map_or(len, |batch| batch.last - batch.base + 1);
+                        let shift = u32::from(count - throttle + 1);
+                        size.checked_shr(shift).unwrap_or(0).max(1)
+                    };
+                    // Within the log batch it was halved from.
+                    let in_batch = batch.map_or(len, |batch| batch.last - offset + 1);
+                    let take = cap.min(left).min(len).min(in_batch);
+                    if take < len {
+                        self.split(offset + take);
+                    }
+                    if let Some(run) = self.runs.get_mut(&offset) {
+                        run.state = RecordState::Acquired;
+                        run.count = run.count.saturating_add(1);
+                        run.owner = Some(Arc::clone(&owner));
+                        run.deadline = Some(deadline);
+                        out.push(Acquired {
+                            first: offset,
+                            last: run.last,
+                            delivery_count: run.count,
+                        });
+                    }
+                    break;
+                }
                 if left < len {
                     self.split(offset + left);
                 }
@@ -366,7 +414,7 @@ impl SharePartition {
 
         let cached = self.runs.range(self.start..).next().is_some();
         let next_batch = batches.iter().find(|batch| batch.last >= self.end);
-        if let (true, true, Some(batch)) = (room > 0, left > 0, next_batch) {
+        if let (true, true, false, Some(batch)) = (room > 0, left > 0, throttled, next_batch) {
             // A slice that overlaps the cached records continues from the
             // window's end, so a gap before the next batch is acquired too
             // (4.2 step 7). Otherwise new records start at the batch, and
@@ -422,6 +470,70 @@ impl SharePartition {
         }
         self.advance();
         self.coalesce();
+        out
+    }
+
+    /// Archive the offsets of aborted transactions that `member` has just
+    /// acquired, for a `read_committed` group (4.5): in memory only, never
+    /// logged, as in Kafka, and they are taken out of `acquired`. A rebuilt
+    /// share-partition finds them available, and the next `read_committed`
+    /// fetch archives them again.
+    pub fn archive_aborted(
+        &mut self,
+        member: &str,
+        aborted: &[(i64, i64)],
+        acquired: Vec<Acquired>,
+    ) -> Vec<Acquired> {
+        if aborted.is_empty() {
+            return acquired;
+        }
+        self.generation += 1;
+        for &(first, last) in aborted {
+            let first = first.max(self.start);
+            if first > last {
+                continue;
+            }
+            self.split(first);
+            if let Some(after) = last.checked_add(1) {
+                self.split(after);
+            }
+            for (_, run) in self.runs.range_mut(first..=last) {
+                if run.owned_by(member) {
+                    run.state = RecordState::Archived;
+                    run.owner = None;
+                    run.deadline = None;
+                }
+            }
+        }
+        self.advance();
+        self.coalesce();
+        let mut out = Vec::with_capacity(acquired.len());
+        for range in acquired {
+            let mut pieces = vec![(range.first, range.last)];
+            for &(first, last) in aborted {
+                pieces = pieces
+                    .into_iter()
+                    .flat_map(|(from, to)| {
+                        if to < first || from > last {
+                            return vec![(from, to)];
+                        }
+                        let mut kept = Vec::new();
+                        if from < first {
+                            kept.push((from, first - 1));
+                        }
+                        if to > last {
+                            kept.push((last + 1, to));
+                        }
+                        kept
+                    })
+                    .collect();
+            }
+            out.extend(pieces.into_iter().map(|(first, last)| Acquired {
+                first,
+                last,
+                delivery_count: range.delivery_count,
+            }));
+        }
         out
     }
 
@@ -707,6 +819,12 @@ fn segments(ack: &AckBatch, low: i64) -> Vec<(i64, i64, i8)> {
         }
     }
     out
+}
+
+/// Kafka's throttle threshold, `max(2, ceil(limit / 2))` (3.9): a record
+/// delivered this many times is redelivered in shrinking batches.
+pub fn throttle_limit(limit: u16) -> u16 {
+    limit.div_ceil(2).max(2)
 }
 
 /// A new acquisition's response ranges: split at a log batch start once

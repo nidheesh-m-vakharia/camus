@@ -17,8 +17,8 @@ mod session;
 
 pub use logged::{Logged, LoggedRange};
 pub use partition::{
-    max_runs, validate_acks, AckBatch, AcquireMode, Acquired, Change, Limits, LogBatch,
-    RecordState, SharePartition, Update,
+    max_runs, throttle_limit, validate_acks, AckBatch, AcquireMode, Acquired, Change, Limits,
+    LogBatch, RecordState, SharePartition, Update,
 };
 pub use session::{AckContext, FetchContext, Partition, SessionKey, Sessions};
 

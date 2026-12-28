@@ -427,6 +427,7 @@ dependencies = [
  "anyhow",
  "camus-protocol",
  "camus-raft",
+ "camus-share",
  "crc",
  "openraft",
  "redb",

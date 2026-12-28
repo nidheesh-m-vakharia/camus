@@ -549,7 +549,7 @@ fn jdk(tool: &str) -> String {
     }
 }
 
-fn produce(stream: &mut TcpStream, correlation: i32, raw: Bytes, _producer: i64) {
+pub(crate) fn produce(stream: &mut TcpStream, correlation: i32, raw: Bytes, _producer: i64) {
     let mut topic = TopicProduceData::default();
     topic.name = TopicName(StrBytes::from_static_str("orders"));
     topic.partition_data = vec![PartitionProduceData::default()
@@ -623,7 +623,7 @@ fn start(root: &Path, env: &[(&str, &str)]) -> (Node, TcpStream) {
     (node, stream)
 }
 
-fn init_producer(
+pub(crate) fn init_producer(
     stream: &mut TcpStream,
     correlation: i32,
     timeout_ms: i32,
@@ -719,7 +719,7 @@ fn a_transaction_past_its_timeout_is_aborted_and_its_producer_fenced() {
     assert_eq!(recovered.producer_epoch, epoch + 2);
 }
 
-fn add_partition(stream: &mut TcpStream, correlation: i32, producer: i64, epoch: i16) {
+pub(crate) fn add_partition(stream: &mut TcpStream, correlation: i32, producer: i64, epoch: i16) {
     send(
         stream,
         ApiKey::AddPartitionsToTxn,
@@ -742,7 +742,13 @@ fn add_partition(stream: &mut TcpStream, correlation: i32, producer: i64, epoch:
     );
 }
 
-fn end(stream: &mut TcpStream, correlation: i32, producer: i64, epoch: i16, commit: bool) {
+pub(crate) fn end(
+    stream: &mut TcpStream,
+    correlation: i32,
+    producer: i64,
+    epoch: i16,
+    commit: bool,
+) {
     send(
         stream,
         ApiKey::EndTxn,

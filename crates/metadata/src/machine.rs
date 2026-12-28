@@ -679,6 +679,16 @@ fn apply_command(
             Command::AlterConfigs { changes } => {
                 admin::alter_configs(&read, &changes).and_then(admin::outcome)
             }
+            Command::ShareUpdate {
+                group,
+                topic_id,
+                partition,
+                start,
+                ranges,
+                term,
+            } => {
+                crate::share_state::apply(&read, &group, &topic_id, partition, start, &ranges, term)
+            }
             Command::AlterGroupConfigs { changes } => {
                 admin::group_configs(&read, &changes).and_then(admin::outcome)
             }

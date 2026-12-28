@@ -26,8 +26,8 @@ use camus_protocol::messages::{
 };
 use camus_protocol::protocol::StrBytes;
 use support::{
-    connect, create_wal_topic, init, kafka_addr, partition_leader, produce, recv, send, single,
-    wait_settled, Node, Opts, TOPIC,
+    connect, create_topic, create_wal_topic, init, kafka_addr, partition_leader, produce, recv,
+    send, single, wait_settled, Node, Opts, TOPIC,
 };
 use uuid::Uuid;
 
@@ -561,6 +561,12 @@ fn a_broker_that_does_not_lead_names_the_leader() -> TestResult {
 
 /// Wait until `node` logs share updates on its shards (ADR 0026, step 2b).
 fn wait_share_logging(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
+    wait_gauge(node, "camus_share_logging_shards")
+}
+
+/// Wait until gauge `name` on `node` is above zero.
+fn wait_gauge(node: &Node, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix = format!("{name} ");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let body = reqwest::blocking::get(format!("http://{}/metrics", node.http))
@@ -569,7 +575,7 @@ fn wait_share_logging(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_default();
         let on = body
             .lines()
-            .find_map(|line| line.strip_prefix("camus_share_logging_shards "))
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
             .and_then(|value| value.trim().parse::<u64>().ok())
             .is_some_and(|shards| shards > 0);
         if on {
@@ -683,5 +689,251 @@ fn a_wal_topic_is_refused_until_its_shard_logs_share_updates() -> TestResult {
         .and_then(|topic| topic.partitions.first())
         .map(|partition| partition.error_code);
     assert_eq!(code, Some(LEADER_NOT_AVAILABLE));
+    Ok(())
+}
+
+/// `r2` topics log share state in the metadata group: a restart keeps the
+/// acknowledgements, as on `wal` topics. Needs MinIO.
+#[test]
+fn r2_acknowledgements_survive_a_restart() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("r2 share state; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let mut node = Node::with(1, root.path(), preview());
+    init(std::slice::from_ref(&node), &[1]);
+    wait_settled(&[&node]);
+    let addr = kafka_addr(&node);
+    create_topic(&addr, "r2");
+    partition_leader(&addr, None);
+    wait_gauge(&node, "camus_share_metadata_logging")?;
+    let topic = topic_id(&addr)?;
+    settle_three(&addr, topic)?;
+    assert_eq!(produce(&addr, "four").0, 0);
+
+    node.restart();
+    wait_settled(&[&node]);
+    wait_gauge(&node, "camus_share_metadata_logging")?;
+    let addr = kafka_addr(&node);
+    let mut c = Member::new(&addr, "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(15))?,
+        vec![(1, 1, 2), (3, 3, 1)]
+    );
+    Ok(())
+}
+
+/// A transactional batch of `count` records for producer `producer`, from
+/// sequence `sequence`.
+fn txn_batch(
+    count: i32,
+    producer: i64,
+    epoch: i16,
+    sequence: i32,
+) -> Result<bytes::Bytes, Box<dyn std::error::Error>> {
+    use camus_protocol::records::{
+        Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
+        NO_PARTITION_LEADER_EPOCH,
+    };
+    let records: Vec<Record> = (0..count)
+        .map(|index| Record {
+            transactional: true,
+            control: false,
+            delete_horizon: false,
+            partition_leader_epoch: NO_PARTITION_LEADER_EPOCH,
+            producer_id: producer,
+            producer_epoch: epoch,
+            sequence: sequence + index,
+            timestamp_type: TimestampType::Creation,
+            offset: i64::from(index),
+            timestamp: 9,
+            key: Some(bytes::Bytes::from_static(b"k")),
+            value: Some(bytes::Bytes::from(format!("v{}", sequence + index))),
+            headers: Default::default(),
+        })
+        .collect();
+    let mut buf = bytes::BytesMut::new();
+    RecordBatchEncoder::encode(
+        &mut buf,
+        &records,
+        &RecordEncodeOptions {
+            version: 2,
+            compression: Compression::None,
+        },
+    )?;
+    Ok(buf.freeze())
+}
+
+/// A `read_committed` share group never gets aborted records: their offsets
+/// are archived and left out of `acquired_records`, and only the abort
+/// marker, at the aborted batch's last offset, is acquired for a gap ack.
+#[test]
+fn a_read_committed_group_never_gets_aborted_records() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    read_committed_case(&kafka_addr(&node))
+}
+
+/// The same on an `r2` topic, whose share state is in the metadata group.
+/// Needs MinIO.
+#[test]
+fn an_r2_read_committed_group_never_gets_aborted_records() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("r2 read_committed share fetch; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let node = r2_single(root.path())?;
+    read_committed_case(&kafka_addr(&node))
+}
+
+/// One broker with an `r2` `TOPIC`, once its share state is logged.
+fn r2_single(dir: &std::path::Path) -> Result<Node, Box<dyn std::error::Error>> {
+    let node = Node::with(1, dir, preview());
+    init(std::slice::from_ref(&node), &[1]);
+    wait_settled(&[&node]);
+    let addr = kafka_addr(&node);
+    create_topic(&addr, "r2");
+    partition_leader(&addr, None);
+    wait_gauge(&node, "camus_share_metadata_logging")?;
+    Ok(node)
+}
+
+fn read_committed_case(addr: &str) -> TestResult {
+    let addr = addr.to_string();
+    let topic = topic_id(&addr)?;
+    set_group_config(&addr, "share.isolation.level", "read_committed")?;
+    let mut a = Member::new(&addr, "member-a");
+    assert_eq!(a.fetch(topic, &[], 0).error_code, 0);
+
+    let mut stream = connect(&addr);
+    let started = crate::txn::init_producer(&mut stream, 1, 60_000, None);
+    assert_eq!(started.error_code, 0);
+    let (producer, epoch) = (started.producer_id.0, started.producer_epoch);
+    // Offset 0 committed, 1..=3 aborted (marker at 3), 4 committed.
+    let mut sequence = 0;
+    for (round, (count, commit)) in [(1, true), (3, false), (1, true)].into_iter().enumerate() {
+        let base = 10 * (i32::try_from(round)? + 1);
+        crate::txn::add_partition(&mut stream, base, producer, epoch);
+        crate::txn::produce(
+            &mut stream,
+            base + 1,
+            txn_batch(count, producer, epoch, sequence)?,
+            producer,
+        );
+        crate::txn::end(&mut stream, base + 2, producer, epoch, commit);
+        sequence += count;
+    }
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let response = a.fetch(topic, &[], 200);
+        got.extend(acquired(&response));
+        if got.iter().any(|(_, last, _)| *last >= 4) {
+            break;
+        }
+    }
+    assert_eq!(got, vec![(0, 0, 1), (3, 4, 1)]);
+    let settled = a.acknowledge(topic, &[(0, 0, ACCEPT), (3, 3, 0), (4, 4, ACCEPT)]);
+    assert_eq!(ack_result(&settled), Some(0));
+    Ok(())
+}
+
+/// The share metrics count what happened: acknowledgements by type,
+/// acquired records, and requests.
+#[test]
+fn share_metrics_count_acknowledgements_and_records() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    settle_three(&addr, topic)?;
+    let body = reqwest::blocking::get(format!("http://{}/metrics", node.http))?.text()?;
+    let value = |series: &str| -> Option<u64> {
+        body.lines()
+            .find_map(|line| line.strip_prefix(series))
+            .and_then(|rest| rest.trim().parse().ok())
+    };
+    for kind in ["accept", "release", "reject"] {
+        let series = format!("camus_share_record_acknowledgements_total{{type=\"{kind}\"}} ");
+        assert_eq!(value(&series), Some(1), "{kind}");
+    }
+    assert!(value("camus_share_acquired_records_total ").is_some_and(|n| n >= 3));
+    assert!(value("camus_share_fetch_requests_total ").is_some_and(|n| n >= 2));
+    assert!(value("camus_share_acknowledge_requests_total ").is_some_and(|n| n >= 1));
+    assert_eq!(value("camus_share_partitions "), Some(1));
+    Ok(())
+}
+
+/// While a metadata member has not said it applies share updates, an `r2`
+/// topic is refused with a retriable error rather than served from memory.
+#[test]
+fn an_r2_topic_is_refused_until_metadata_logs_share_updates() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let node = Node::with(
+        1,
+        root.path(),
+        preview().env("CAMUS_FAILPOINT", "no-stamp-capability"),
+    );
+    init(std::slice::from_ref(&node), &[1]);
+    wait_settled(&[&node]);
+    let addr = kafka_addr(&node);
+    create_topic(&addr, "r2");
+    let topic = topic_id(&addr)?;
+    let mut a = Member::new(&addr, "member-a");
+    let response = a.fetch(topic, &[], 0);
+    assert_eq!(response.error_code, 0);
+    let code = response
+        .responses
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .map(|partition| partition.error_code);
+    assert_eq!(code, Some(LEADER_NOT_AVAILABLE));
+    Ok(())
+}
+
+/// The metadata leader, which leads `r2` share-partitions, dies after the
+/// acknowledgements; the new one rebuilds from the metadata log. Needs
+/// MinIO.
+#[test]
+fn a_new_metadata_leader_rebuilds_r2_share_state() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("r2 share failover; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let mut nodes: Vec<Node> = (1..=3)
+        .map(|id| Node::with(id, &root.path().join(format!("node-{id}")), preview()))
+        .collect();
+    init(&nodes, &[1, 2, 3]);
+    let meta = wait_settled(&nodes.iter().collect::<Vec<_>>());
+    let leader = nodes
+        .iter()
+        .position(|node| node.id == meta)
+        .ok_or("no metadata leader")?;
+    let leader_addr = kafka_addr(&nodes[leader]);
+    create_topic(&leader_addr, "r2");
+    partition_leader(&leader_addr, None);
+    for node in &nodes {
+        wait_gauge(node, "camus_share_metadata_logging")?;
+    }
+    let topic = topic_id(&leader_addr)?;
+    settle_three(&leader_addr, topic)?;
+
+    nodes[leader].kill();
+    // An r2 partition is led by the metadata leader: wait for one that is
+    // not the broker just killed. Right after the kill the survivors still
+    // agree on it, so waiting for agreement alone is not enough.
+    let survivor = nodes
+        .iter()
+        .find(|node| node.id != meta)
+        .ok_or("no survivor")?;
+    let (_, new_leader) = partition_leader(&kafka_addr(survivor), Some(meta));
+    let mut c = Member::new(&new_leader, "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(20))?,
+        vec![(1, 1, 2)]
+    );
     Ok(())
 }

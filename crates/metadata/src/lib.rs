@@ -18,6 +18,7 @@ pub mod mirror;
 mod network;
 mod producers;
 mod recover;
+pub mod share_state;
 pub mod snapshot;
 mod txn;
 
@@ -470,6 +471,24 @@ pub enum Command {
         /// One entry per group, each with resource type 32.
         changes: Vec<admin::ConfigChange>,
     },
+    /// A share-partition's logged changes for an `r2` topic (ADR 0026,
+    /// step 2b): as the WAL's `ShareUpdate` for `wal` topics. Applied only
+    /// in the term the leader built the state in. Sent only once every
+    /// metadata member applies it.
+    ShareUpdate {
+        /// Share group.
+        group: String,
+        /// Topic id, a UUID string.
+        topic_id: String,
+        /// Partition.
+        partition: i32,
+        /// The share-partition start offset after these changes.
+        start: i64,
+        /// The changed ranges.
+        ranges: Vec<camus_share::LoggedRange>,
+        /// The term the leader built this share-partition's state in.
+        term: u64,
+    },
 }
 
 impl Command {
@@ -491,6 +510,22 @@ impl Command {
                     .map(|command| command.in_term(entry_term))
                     .collect(),
             ),
+            // State built under another leadership may be stale: refused.
+            Command::ShareUpdate {
+                group,
+                topic_id,
+                partition,
+                start,
+                ranges,
+                term,
+            } if term != entry_term => Command::ShareUpdate {
+                group,
+                topic_id,
+                partition,
+                start,
+                ranges,
+                term: share_state::STALE_TERM,
+            },
             command => command,
         }
     }
@@ -775,6 +810,25 @@ impl MetadataNode {
     }
 
     /// Commit an admin or group command. `value` is command-specific.
+    /// Queue `command` for the group commit and return once it is queued,
+    /// in call order: commands queued by one caller reach the log in that
+    /// order. Await the result for the commit.
+    pub async fn enqueue(
+        &self,
+        command: Command,
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<Response>> + Send> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.writes
+            .send((command, done))
+            .await
+            .map_err(|_| anyhow::anyhow!("metadata committer stopped"))?;
+        Ok(async move {
+            wait.await
+                .map_err(|_| anyhow::anyhow!("metadata committer stopped"))?
+                .map_err(anyhow::Error::msg)
+        })
+    }
+
     pub async fn apply(&self, command: Command) -> anyhow::Result<Response> {
         let response = self.submit(command).await?;
         Ok(response)
@@ -1040,6 +1094,15 @@ mod command_tests {
             changes: Vec::new(),
         };
         assert_eq!(first(&group_configs)?, 43);
+        let share = Command::ShareUpdate {
+            group: "g".into(),
+            topic_id: "t".into(),
+            partition: 0,
+            start: 0,
+            ranges: Vec::new(),
+            term: 1,
+        };
+        assert_eq!(first(&share)?, 44);
         Ok(())
     }
 }

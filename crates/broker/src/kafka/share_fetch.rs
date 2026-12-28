@@ -4,9 +4,9 @@
 //! `docs/kafka-share-fetch-port.md` (section numbers below refer to it).
 //!
 //! A preview: served only with `CAMUS_SHARE_FETCH_PREVIEW=1`, and never
-//! listed in `ApiVersions`. Share state lives in memory until step 2b logs
-//! it through the WAL, so a restart or leader change forgets acquisitions
-//! and acks.
+//! listed in `ApiVersions`. Share state is logged, in the WAL shard for a
+//! `wal` topic and in the metadata group for an `r2` one, and never kept
+//! unlogged.
 //!
 //! - A share-partition lives on the broker that leads its partition: the
 //!   WAL shard leader for a `wal` topic, the metadata leader for an `r2`
@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use camus_metadata::group_config::{self, OffsetReset};
+use camus_metadata::share_state;
 use camus_metadata::Topic;
 use camus_protocol::batch;
 use camus_protocol::messages::share_acknowledge_response::{
@@ -238,6 +239,83 @@ impl Entry {
     }
 }
 
+/// Share metrics (ADR 0026, step 2c): fixed counters and gauges, the
+/// Prometheus form of Kafka's share meters. `docs/metrics.md` lists them.
+pub mod metrics {
+    use std::sync::atomic::AtomicU64;
+
+    pub static FETCH_REQUESTS: AtomicU64 = AtomicU64::new(0);
+    pub static FETCH_FAILED: AtomicU64 = AtomicU64::new(0);
+    pub static ACK_REQUESTS: AtomicU64 = AtomicU64::new(0);
+    pub static ACK_FAILED: AtomicU64 = AtomicU64::new(0);
+    /// Acknowledged records by type: accept, release, reject, renew. GAP
+    /// is left out, as in Kafka.
+    pub static ACKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    pub static ACQUIRED: AtomicU64 = AtomicU64::new(0);
+    pub static LOCK_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+    pub static PARTITIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+    pub static PARTITIONS: AtomicU64 = AtomicU64::new(0);
+    pub static SESSIONS: AtomicU64 = AtomicU64::new(0);
+}
+
+/// Count acknowledged records by type, once their acks took effect: only
+/// offsets the acks changed (`changed`), so skipped ones do not count.
+/// A renew changes no logged state, so renews count as requested.
+fn count_acks(acks: &[AckBatch], changed: &[camus_share::Change]) {
+    let overlap = |first: i64, last: i64| -> u64 {
+        changed
+            .iter()
+            .map(|change| {
+                let low = first.max(change.first);
+                let high = last.min(change.last);
+                u64::try_from(high - low + 1).unwrap_or(0)
+            })
+            .sum()
+    };
+    for ack in acks {
+        let mut segment = |first: i64, last: i64, ty: i8| {
+            let records = if ty == 4 {
+                u64::try_from(last - first + 1).unwrap_or(0)
+            } else {
+                overlap(first, last)
+            };
+            count_ack(ty, records);
+        };
+        match ack.types.as_slice() {
+            [ty] => segment(ack.first, ack.last, *ty),
+            types => {
+                for (offset, ty) in (ack.first..=ack.last).zip(types) {
+                    segment(offset, offset, *ty);
+                }
+            }
+        }
+    }
+}
+
+fn count_ack(ty: i8, records: u64) {
+    if let Some(counter) = usize::try_from(ty - 1)
+        .ok()
+        .and_then(|index| metrics::ACKS.get(index))
+    {
+        counter.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
+/// Whether every metadata member applies `ShareUpdate`, as the capability
+/// gate last found: until then `r2` share-partitions are refused.
+pub static SHARE_META_LOG: AtomicBool = AtomicBool::new(false);
+
+/// Where a share-partition's updates are logged (ADR 0026, step 2b).
+enum LogTarget {
+    /// A `wal` topic's WAL shard.
+    Wal(Arc<camus_wal::Shard>),
+    /// The metadata group, for an `r2` topic.
+    Meta,
+}
+
+/// Resolves when a queued share update commits, or with its error code.
+type Committing = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), i16>> + Send>>;
+
 /// The partition code for a failed share update.
 fn write_code(err: &camus_wal::WriteError) -> i16 {
     match err {
@@ -292,6 +370,13 @@ impl ShareState {
     fn drop_key(&self, key: &Key) {
         if let Ok(mut partitions) = self.partitions.lock() {
             partitions.remove(key);
+            metrics::PARTITIONS.store(partitions.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn count_sessions(&self) {
+        if let Ok(sessions) = self.sessions.lock() {
+            metrics::SESSIONS.store(sessions.len() as u64, Ordering::Relaxed);
         }
     }
 
@@ -336,6 +421,7 @@ impl ShareState {
                 });
             if let Some(evict) = evict {
                 partitions.remove(&evict);
+                metrics::PARTITIONS.store(partitions.len() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -385,6 +471,28 @@ fn valid_ids(group: &str, member: Option<&StrBytes>) -> Option<String> {
         && member.chars().count() <= MAX_MEMBER_ID_CHARS
         && group.len() <= MAX_GROUP_ID_BYTES;
     fits.then_some(member)
+}
+
+/// The aborted ranges in a `read_committed` read: each abort marker, which
+/// takes an aborted batch's last offset, and the hole before it, back to
+/// the previous batch or the read's start. A hole that also spans compacted
+/// offsets holds no records there, so archiving it loses nothing.
+fn aborted_ranges(records: &Bytes, infos: &[batch::BatchInfo], from: i64) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut previous: Option<i64> = None;
+    for info in infos {
+        let raw = records.get(cursor..).unwrap_or_default();
+        if batch::is_control(raw) {
+            let start = previous.map_or(from, |last| last + 1).max(from);
+            if start < info.base_offset {
+                out.push((start, info.base_offset - 1));
+            }
+        }
+        previous = Some(info.last_offset);
+        cursor += info.len;
+    }
+    out
 }
 
 /// The fetched bytes trimmed to the log batches spanning the acquired
@@ -501,7 +609,7 @@ impl Kafka {
         settings: &GroupShare,
     ) -> Result<Shared, i16> {
         let key: Key = (group.to_string(), topic_id, partition);
-        let shard = self.share_shard(topic, partition)?;
+        let target = self.share_target(topic, partition)?;
         if let Some(found) = self.share.get(&key) {
             if self.share_current(&found, topic, partition) {
                 return Ok(found);
@@ -518,14 +626,10 @@ impl Kafka {
             self.share.drop_key(&key);
         }
         let epoch = self.partition_epoch(topic, partition);
-        let term = shard.as_ref().map_or(0, |shard| shard.term());
-        let logged = match &shard {
-            Some(shard) => shard
-                .share_state(group, topic_id.as_bytes(), partition)
-                .await
-                .map_err(|err| write_code(&err))?,
-            None => None,
-        };
+        let term = self.target_term(&target);
+        let logged = self
+            .target_state(&target, topic, group, topic_id, partition)
+            .await?;
         let state = match logged {
             Some(logged) => logged.restore(),
             None => {
@@ -554,38 +658,147 @@ impl Kafka {
             .lock()
             .map_err(|_| LEADER_NOT_AVAILABLE)?;
         if partitions.len() >= MAX_SHARE_PARTITIONS && !partitions.contains_key(&key) {
+            metrics::PARTITIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err(LEADER_NOT_AVAILABLE);
         }
         let created: Shared = Arc::new(Entry::new(state, epoch, term));
         partitions.insert(key, Arc::clone(&created));
+        metrics::PARTITIONS.store(partitions.len() as u64, Ordering::Relaxed);
         Ok(created)
     }
 
-    /// The WAL shard that logs this partition's share updates. `Ok(None)`
-    /// for an `r2` topic, whose share state stays in memory for now. A
-    /// `wal` topic whose shard does not log share updates yet, after a
-    /// restart or while a member is on an older release, is refused with a
-    /// retriable error: its state is never kept unlogged.
-    fn share_shard(
-        &self,
-        topic: &Topic,
-        partition: i32,
-    ) -> Result<Option<Arc<camus_wal::Shard>>, i16> {
+    /// Where this partition's share updates are logged: its WAL shard for
+    /// a `wal` topic, the metadata group for an `r2` one. Until that log
+    /// takes share updates, just after a restart or while a member is on an
+    /// older release, the partition is refused with a retriable error:
+    /// share state is never kept unlogged.
+    fn share_target(&self, topic: &Topic, partition: i32) -> Result<LogTarget, i16> {
         if topic.durability != "wal" {
-            return Ok(None);
+            return if SHARE_META_LOG.load(Ordering::Acquire) {
+                Ok(LogTarget::Meta)
+            } else {
+                Err(LEADER_NOT_AVAILABLE)
+            };
         }
         match self.wal_of(topic, partition) {
-            Some(shard) if shard.share_logging() => Ok(Some(shard)),
+            Some(shard) if shard.share_logging() => Ok(LogTarget::Wal(shard)),
             Some(_) => Err(LEADER_NOT_AVAILABLE),
             None => Err(NOT_LEADER_OR_FOLLOWER),
+        }
+    }
+
+    /// The log's current Raft term, which fences stale state.
+    fn target_term(&self, target: &LogTarget) -> u64 {
+        match target {
+            LogTarget::Wal(shard) => shard.term(),
+            LogTarget::Meta => self.node.raft.metrics().borrow().current_term,
+        }
+    }
+
+    /// A share-partition's logged state, read once leadership is confirmed,
+    /// so every committed update is in it.
+    async fn target_state(
+        &self,
+        target: &LogTarget,
+        topic: &Topic,
+        group: &str,
+        topic_id: Uuid,
+        partition: i32,
+    ) -> Result<Option<camus_share::Logged>, i16> {
+        match target {
+            LogTarget::Wal(shard) => shard
+                .share_state(group, topic_id.as_bytes(), partition)
+                .await
+                .map_err(|err| write_code(&err)),
+            LogTarget::Meta => {
+                self.node
+                    .linearizable()
+                    .await
+                    .map_err(|_| NOT_LEADER_OR_FOLLOWER)?;
+                // A read error or a row that does not parse is an error, not
+                // "nothing logged": that would restart the group at
+                // share.auto.offset.reset and skip records.
+                let raw = self
+                    .node
+                    .read_local(&share_state::key(&topic.id, partition, group))
+                    .map_err(|_| LEADER_NOT_AVAILABLE)?;
+                match raw {
+                    None => Ok(None),
+                    Some(raw) => share_state::parse(Some(&raw))
+                        .map(Some)
+                        .ok_or(UNKNOWN_SERVER_ERROR),
+                }
+            }
+        }
+    }
+
+    /// Queue one update to the log, in call order, and return what resolves
+    /// when it commits.
+    #[allow(clippy::too_many_arguments)]
+    async fn target_submit(
+        &self,
+        target: &LogTarget,
+        topic: &Topic,
+        group: &str,
+        topic_id: Uuid,
+        partition: i32,
+        start: i64,
+        ranges: Vec<LoggedRange>,
+        term: u64,
+    ) -> Result<Committing, i16> {
+        match target {
+            LogTarget::Wal(shard) => {
+                let pending = shard
+                    .submit_share(
+                        group.to_string(),
+                        *topic_id.as_bytes(),
+                        partition,
+                        start,
+                        ranges,
+                        term,
+                    )
+                    .await
+                    .map_err(|err| write_code(&err))?;
+                Ok(Box::pin(async move {
+                    match pending.wait().await {
+                        Ok(response) if response.error_code == 0 => Ok(()),
+                        Ok(response) => Err(response.error_code),
+                        Err(err) => Err(write_code(&err)),
+                    }
+                }))
+            }
+            LogTarget::Meta => {
+                if !self.leader() {
+                    return Err(NOT_LEADER_OR_FOLLOWER);
+                }
+                let committing = self
+                    .node
+                    .enqueue(camus_metadata::Command::ShareUpdate {
+                        group: group.to_string(),
+                        topic_id: topic.id.clone(),
+                        partition,
+                        start,
+                        ranges,
+                        term,
+                    })
+                    .await
+                    .map_err(|_| NOT_LEADER_OR_FOLLOWER)?;
+                Ok(Box::pin(async move {
+                    match committing.await {
+                        Ok(response) if response.error_code == 0 => Ok(()),
+                        Ok(response) => Err(response.error_code),
+                        Err(_) => Err(NOT_LEADER_OR_FOLLOWER),
+                    }
+                }))
+            }
         }
     }
 
     /// Whether `entry` still describes the partition: built under its
     /// leader epoch and its shard's term, with no failed update.
     fn share_current(&self, entry: &Entry, topic: &Topic, partition: i32) -> bool {
-        let term = match self.share_shard(topic, partition) {
-            Ok(shard) => shard.map_or(0, |shard| shard.term()),
+        let term = match self.share_target(topic, partition) {
+            Ok(target) => self.target_term(&target),
             Err(_) => return false,
         };
         entry.epoch == self.partition_epoch(topic, partition)
@@ -618,15 +831,8 @@ impl Kafka {
                 Err(UNKNOWN_SERVER_ERROR)
             };
         }
-        let shard = match self.share_shard(topic, partition) {
-            Ok(Some(shard)) => shard,
-            Ok(None) => {
-                return if state.apply(update) {
-                    Ok(None)
-                } else {
-                    Err(UNKNOWN_SERVER_ERROR)
-                };
-            }
+        let target = match self.share_target(topic, partition) {
+            Ok(target) => target,
             Err(code) => {
                 if keep {
                     state.apply(update);
@@ -644,7 +850,7 @@ impl Kafka {
         }
         // Built under another term, this state may be stale: log nothing
         // from it, and rebuild it from the log.
-        let stale = entry.term != shard.term();
+        let stale = entry.term != self.target_term(&target);
         let in_flight = entry
             .queued
             .load(Ordering::Acquire)
@@ -665,23 +871,25 @@ impl Kafka {
             });
         }
         let ranges: Vec<LoggedRange> = update.changes.iter().map(LoggedRange::from).collect();
-        let queued = shard
-            .submit_share(
-                group.to_string(),
-                *topic_id.as_bytes(),
+        let queued = self
+            .target_submit(
+                &target,
+                topic,
+                group,
+                topic_id,
                 partition,
                 update.start,
                 ranges,
                 entry.term,
             )
             .await;
-        let pending = match queued {
-            Ok(pending) => pending,
-            Err(err) => {
+        let committing = match queued {
+            Ok(committing) => committing,
+            Err(code) => {
                 if keep {
                     state.apply(update);
                 }
-                return Err(write_code(&err));
+                return Err(code);
             }
         };
         let seq = entry.queued.fetch_add(1, Ordering::AcqRel) + 1;
@@ -695,11 +903,7 @@ impl Kafka {
         // a fetch waiting on this update forever.
         let progress = Arc::clone(entry);
         tokio::spawn(async move {
-            let outcome = match pending.wait().await {
-                Ok(response) if response.error_code == 0 => Ok(()),
-                Ok(response) => Err(response.error_code),
-                Err(err) => Err(write_code(&err)),
-            };
+            let outcome = committing.await;
             progress.logged.send_modify(|progress| {
                 match outcome {
                     Ok(()) => progress.committed(seq),
@@ -723,6 +927,13 @@ impl Kafka {
         settings: &GroupShare,
     ) {
         if let Some(expired) = state.expire(&settings.limits, Instant::now()) {
+            let records: i64 = expired
+                .changes
+                .iter()
+                .map(|change| change.last - change.first + 1)
+                .sum();
+            metrics::LOCK_TIMEOUTS
+                .fetch_add(u64::try_from(records).unwrap_or(0), Ordering::Relaxed);
             // As in Kafka, an expiry whose write fails still stands here. If
             // the failure marks the share-partition, it is rebuilt from the
             // log, without the expiry.
@@ -769,6 +980,7 @@ impl Kafka {
             Some(shared) if self.share_current(&shared, &topic, partition) => shared,
             _ => return Err((UNKNOWN_TOPIC_OR_PARTITION, None)),
         };
+        let mut changed = Vec::new();
         let seq = {
             let mut state = shared.state.lock().await;
             self.share_expire(
@@ -778,6 +990,7 @@ impl Kafka {
             let update = state
                 .acknowledge(member, acks, &settings.limits, Instant::now())
                 .map_err(|code| (code, None))?;
+            changed = update.changes.clone();
             self.share_log(
                 &shared, &mut state, &topic, group, topic_id, partition, update, false,
             )
@@ -788,6 +1001,7 @@ impl Kafka {
         if let Some(seq) = seq {
             shared.committed(seq).await.map_err(|code| (code, None))?;
         }
+        count_acks(acks, &changed);
         Ok(())
     }
 
@@ -911,6 +1125,15 @@ impl Kafka {
             &settings.limits,
             Instant::now(),
         );
+        // A read_committed read puts an abort marker at an aborted batch's
+        // last offset and leaves a hole before it: those offsets are
+        // archived, in memory only, and not handed out (section 4.5).
+        let acquired = if settings.isolation == 1 {
+            let aborted = aborted_ranges(&records, &infos, from);
+            state.archive_aborted(member, &aborted, acquired)
+        } else {
+            acquired
+        };
         // Every update queued so far, which may have freed these records.
         let barrier = shared.queued.load(Ordering::Acquire);
         drop(state);
@@ -940,6 +1163,7 @@ impl Kafka {
                     .with_delivery_count(i16::try_from(range.delivery_count).unwrap_or(i16::MAX))
             })
             .collect();
+        metrics::ACQUIRED.fetch_add(count as u64, Ordering::Relaxed);
         Some(Fetched {
             row,
             records: count,
@@ -990,6 +1214,7 @@ impl Kafka {
             .and_then(|mut sessions| sessions.disconnect(connection));
         if let Some((key, partitions, _)) = ended {
             self.share_release(&key, partitions).await;
+            self.share.count_sessions();
         }
     }
 
@@ -1004,7 +1229,9 @@ impl Kafka {
         let Ok(request) = ShareFetchRequest::decode(buf, version) else {
             return Reply::Close;
         };
+        metrics::FETCH_REQUESTS.fetch_add(1, Ordering::Relaxed);
         let refuse = |code: i16| {
+            metrics::FETCH_FAILED.fetch_add(1, Ordering::Relaxed);
             let mut response = ShareFetchResponse::default();
             response.error_code = code;
             frame_of(version, header.correlation_id, &response)
@@ -1069,6 +1296,8 @@ impl Kafka {
         let context = match context {
             Ok(context) => context,
             Err(code) => {
+                // An epoch 0 refusal may have closed the old session.
+                self.share.count_sessions();
                 if code == camus_share::codes::SHARE_SESSION_LIMIT_REACHED {
                     // Kafka answers this after `max_wait_ms` (section 1.3).
                     let wait = u64::try_from(request.max_wait_ms.max(0)).unwrap_or(0);
@@ -1330,6 +1559,7 @@ impl Kafka {
                 self.share_release(&key, partitions).await;
             }
         }
+        self.share.count_sessions();
         let shared: Vec<Bytes> = response
             .responses
             .iter()
@@ -1350,7 +1580,9 @@ impl Kafka {
         let Ok(request) = ShareAcknowledgeRequest::decode(buf, version) else {
             return Reply::Close;
         };
+        metrics::ACK_REQUESTS.fetch_add(1, Ordering::Relaxed);
         let refuse = |code: i16| {
+            metrics::ACK_FAILED.fetch_add(1, Ordering::Relaxed);
             let mut response = ShareAcknowledgeResponse::default();
             response.error_code = code;
             frame_of(version, header.correlation_id, &response)
@@ -1451,6 +1683,7 @@ impl Kafka {
                 self.share_release(&key, partitions).await;
             }
         }
+        self.share.count_sessions();
         frame_of(version, header.correlation_id, &response)
     }
 }
