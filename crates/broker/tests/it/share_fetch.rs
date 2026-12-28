@@ -8,6 +8,17 @@ use std::time::{Duration, Instant};
 
 use crate::support;
 
+use camus_protocol::messages::alter_share_group_offsets_request::{
+    AlterShareGroupOffsetsRequestPartition, AlterShareGroupOffsetsRequestTopic,
+};
+use camus_protocol::messages::alter_share_group_offsets_response::AlterShareGroupOffsetsResponse;
+use camus_protocol::messages::delete_groups_response::DeleteGroupsResponse;
+use camus_protocol::messages::delete_share_group_offsets_request::DeleteShareGroupOffsetsRequestTopic;
+use camus_protocol::messages::delete_share_group_offsets_response::DeleteShareGroupOffsetsResponse;
+use camus_protocol::messages::describe_share_group_offsets_request::{
+    DescribeShareGroupOffsetsRequestGroup, DescribeShareGroupOffsetsRequestTopic,
+};
+use camus_protocol::messages::describe_share_group_offsets_response::DescribeShareGroupOffsetsResponse;
 use camus_protocol::messages::incremental_alter_configs_request::{
     AlterConfigsResource, AlterableConfig,
 };
@@ -20,6 +31,11 @@ use camus_protocol::messages::share_acknowledge_request::{
 use camus_protocol::messages::share_acknowledge_response::ShareAcknowledgeResponse;
 use camus_protocol::messages::share_fetch_request::{FetchPartition, FetchTopic};
 use camus_protocol::messages::share_fetch_response::ShareFetchResponse;
+use camus_protocol::messages::share_group_heartbeat_response::ShareGroupHeartbeatResponse;
+use camus_protocol::messages::{
+    AlterShareGroupOffsetsRequest, DeleteGroupsRequest, DeleteShareGroupOffsetsRequest,
+    DescribeShareGroupOffsetsRequest, ShareGroupHeartbeatRequest,
+};
 use camus_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, GroupId, IncrementalAlterConfigsRequest,
     MetadataRequest, ShareAcknowledgeRequest, ShareFetchRequest, TopicName,
@@ -934,6 +950,243 @@ fn a_new_metadata_leader_rebuilds_r2_share_state() -> TestResult {
     assert_eq!(
         fetch_until(&mut c, topic, Duration::from_secs(20))?,
         vec![(1, 1, 2)]
+    );
+    Ok(())
+}
+
+const NON_EMPTY_GROUP: i16 = 68;
+const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+
+/// One `ShareGroupHeartbeat` v1 for `member` of `workers`: join with epoch
+/// 0, leave with -1. Retries while share groups are not served yet.
+fn heartbeat(
+    addr: &str,
+    member: &'static str,
+    epoch: i32,
+) -> Result<i16, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut stream = connect(addr);
+        let request = ShareGroupHeartbeatRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str(GROUP)))
+            .with_member_id(StrBytes::from_static_str(member))
+            .with_member_epoch(epoch)
+            .with_subscribed_topic_names(
+                (epoch == 0).then(|| vec![TopicName(StrBytes::from_static_str(TOPIC))]),
+            );
+        send(&mut stream, ApiKey::ShareGroupHeartbeat, 1, &request);
+        let code = recv::<ShareGroupHeartbeatResponse>(&mut stream, 1).error_code;
+        if code != COORDINATOR_NOT_AVAILABLE || Instant::now() > deadline {
+            return Ok(code);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `workers`' described `(start, lag)` for partition 0 of `TOPIC`.
+fn described(addr: &str) -> Result<(i64, i64), Box<dyn std::error::Error>> {
+    let mut stream = connect(addr);
+    let request = DescribeShareGroupOffsetsRequest::default().with_groups(vec![
+        DescribeShareGroupOffsetsRequestGroup::default()
+            .with_group_id(GroupId(StrBytes::from_static_str(GROUP)))
+            .with_topics(Some(vec![DescribeShareGroupOffsetsRequestTopic::default()
+                .with_topic_name(TopicName(StrBytes::from_static_str(TOPIC)))
+                .with_partitions(vec![0])])),
+    ]);
+    send(&mut stream, ApiKey::DescribeShareGroupOffsets, 1, &request);
+    let response = recv::<DescribeShareGroupOffsetsResponse>(&mut stream, 1);
+    let group = response.groups.first().ok_or("no group")?;
+    if group.error_code != 0 {
+        return Err(format!("describe failed: {}", group.error_code).into());
+    }
+    let partition = group
+        .topics
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .ok_or("no partition")?;
+    Ok((partition.start_offset, partition.lag))
+}
+
+/// Poll describe until it reports `want`, since owners publish summaries
+/// every few seconds.
+fn described_until(addr: &str, want: (i64, i64)) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let got = described(addr)?;
+        if got == want {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("described {got:?}, wanted {want:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `AlterShareGroupOffsets` on partition 0: `(top-level, partition)` codes.
+fn alter(addr: &str, start: i64) -> (i16, Option<i16>) {
+    let mut stream = connect(addr);
+    let request = AlterShareGroupOffsetsRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(GROUP)))
+        .with_topics(vec![AlterShareGroupOffsetsRequestTopic::default()
+            .with_topic_name(TopicName(StrBytes::from_static_str(TOPIC)))
+            .with_partitions(vec![
+                AlterShareGroupOffsetsRequestPartition::default()
+                    .with_partition_index(0)
+                    .with_start_offset(start),
+            ])]);
+    send(&mut stream, ApiKey::AlterShareGroupOffsets, 0, &request);
+    let response = recv::<AlterShareGroupOffsetsResponse>(&mut stream, 0);
+    let partition = response
+        .responses
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .map(|partition| partition.error_code);
+    (response.error_code, partition)
+}
+
+/// `DeleteShareGroupOffsets` on `TOPIC`: `(top-level, topic code, message)`.
+fn delete_offsets(addr: &str) -> (i16, Option<i16>, Option<String>) {
+    let mut stream = connect(addr);
+    let request = DeleteShareGroupOffsetsRequest::default()
+        .with_group_id(GroupId(StrBytes::from_static_str(GROUP)))
+        .with_topics(vec![DeleteShareGroupOffsetsRequestTopic::default()
+            .with_topic_name(TopicName(StrBytes::from_static_str(TOPIC)))]);
+    send(&mut stream, ApiKey::DeleteShareGroupOffsets, 0, &request);
+    let response = recv::<DeleteShareGroupOffsetsResponse>(&mut stream, 0);
+    let topic = response.responses.first();
+    (
+        response.error_code,
+        topic.map(|topic| topic.error_code),
+        topic.and_then(|topic| topic.error_message.as_ref().map(|text| text.to_string())),
+    )
+}
+
+/// Describe reports the start offset and the lag after acknowledgements:
+/// the high watermark less the start and the finished records past it.
+#[test]
+fn describe_reports_the_start_and_the_lag() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    assert_eq!(described(&addr)?, (-1, -1), "no state yet");
+    // 0 accepted, 1 released, 2 rejected: the start is 1, and 2 is finished.
+    settle_three(&addr, topic)?;
+    assert_eq!(produce(&addr, "four").0, 0);
+    // High watermark 4, start 1, one finished past it.
+    described_until(&addr, (1, 2))?;
+    Ok(())
+}
+
+/// Alter is refused while a member is joined; on an empty group it moves
+/// the start, and the next fetch begins there.
+#[test]
+fn alter_moves_the_start_of_an_empty_group() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    for value in ["a", "b", "c", "d", "e"] {
+        assert_eq!(produce(&addr, value).0, 0);
+    }
+    assert_eq!(heartbeat(&addr, "member-a", 0)?, 0);
+    assert_eq!(alter(&addr, 3).0, NON_EMPTY_GROUP);
+    assert_eq!(heartbeat(&addr, "member-a", -1)?, 0);
+    assert_eq!(alter(&addr, 3), (0, Some(0)));
+    described_until(&addr, (3, 2))?;
+    let mut a = Member::new(&addr, "member-b");
+    assert_eq!(
+        fetch_until(&mut a, topic, Duration::from_secs(10))?,
+        vec![(3, 4, 1)]
+    );
+    Ok(())
+}
+
+/// Alter on a group that does not exist creates it, as Kafka does.
+#[test]
+fn alter_creates_a_missing_group() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    for value in ["a", "b", "c"] {
+        assert_eq!(produce(&addr, value).0, 0);
+    }
+    assert_eq!(alter(&addr, 1), (0, Some(0)));
+    let mut a = Member::new(&addr, "member-a");
+    assert_eq!(
+        fetch_until(&mut a, topic, Duration::from_secs(10))?,
+        vec![(1, 2, 1)]
+    );
+    Ok(())
+}
+
+/// Delete forgets the group's state on a topic: the next fetch starts at
+/// share.auto.offset.reset. A topic the group never read is refused.
+#[test]
+fn delete_restarts_the_group_at_its_reset_policy() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    assert_eq!(heartbeat(&addr, "member-a", 0)?, 0);
+    assert_eq!(heartbeat(&addr, "member-a", -1)?, 0);
+    let (_, code, message) = delete_offsets(&addr);
+    assert_eq!(code, Some(UNKNOWN_TOPIC_OR_PARTITION));
+    assert_eq!(
+        message.as_deref(),
+        Some("There is no offset information to delete.")
+    );
+
+    set_group_config(&addr, "share.auto.offset.reset", "earliest")?;
+    settle_three(&addr, topic)?;
+    described_until(&addr, (1, 1))?;
+    assert_eq!(delete_offsets(&addr), (0, Some(0), None));
+    described_until(&addr, (-1, -1))?;
+    let mut b = Member::new(&addr, "member-b");
+    assert_eq!(
+        fetch_until(&mut b, topic, Duration::from_secs(10))?,
+        vec![(0, 2, 1)],
+        "everything again, never delivered"
+    );
+    Ok(())
+}
+
+/// A share group deleted and created again under the same id starts fresh,
+/// never at its predecessor's position.
+#[test]
+fn a_share_group_created_again_starts_fresh() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    assert_eq!(heartbeat(&addr, "member-a", 0)?, 0);
+    set_group_config(&addr, "share.auto.offset.reset", "earliest")?;
+    settle_three(&addr, topic)?;
+    assert_eq!(heartbeat(&addr, "member-a", -1)?, 0);
+    let mut stream = connect(&addr);
+    send(
+        &mut stream,
+        ApiKey::DeleteGroups,
+        2,
+        &DeleteGroupsRequest::default()
+            .with_groups_names(vec![GroupId(StrBytes::from_static_str(GROUP))]),
+    );
+    let deleted = recv::<DeleteGroupsResponse>(&mut stream, 2);
+    assert_eq!(
+        deleted.results.first().map(|result| result.error_code),
+        Some(0)
+    );
+
+    assert_eq!(heartbeat(&addr, "member-c", 0)?, 0);
+    set_group_config(&addr, "share.auto.offset.reset", "earliest")?;
+    let mut c = Member::new(&addr, "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(10))?,
+        vec![(0, 2, 1)],
+        "the new group starts at the log start"
     );
     Ok(())
 }

@@ -118,6 +118,9 @@ pub(super) struct Entry {
     queued: AtomicU64,
     /// Which queued updates committed, and the first that failed.
     logged: tokio::sync::watch::Sender<Progress>,
+    /// The summary last published for describe: start, completed, high
+    /// watermark.
+    published: Mutex<Option<(i64, u64, i64)>>,
 }
 
 /// Which of a share-partition's queued updates are known committed.
@@ -166,6 +169,12 @@ impl Progress {
     }
 }
 
+/// How often share-partition owners publish summaries for describe.
+pub(super) const SUMMARY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Summary rows per metadata command.
+const SUMMARY_BATCH: usize = 256;
+
 /// Most updates a share-partition has queued and not seen committed. Past
 /// it, new ones are refused with a retriable error until the WAL catches
 /// up, so a shard without a quorum cannot pile up waiting tasks.
@@ -189,6 +198,7 @@ impl Entry {
             log_group,
             queued: AtomicU64::new(0),
             logged: tokio::sync::watch::Sender::new(Progress::default()),
+            published: Mutex::new(None),
         }
     }
 
@@ -615,11 +625,13 @@ impl Kafka {
             .map_err(|_| LEADER_NOT_AVAILABLE)?
             .and_then(|raw| serde_json::from_str::<camus_metadata::groups::GroupRecord>(&raw).ok())
             .map_or(0, |record| record.incarnation);
+        // A reset row written for an earlier group of this name is ignored.
         let reset = self
             .node
             .read_local(&share_state::reset_key(group, &topic.id, partition))
             .map_err(|_| LEADER_NOT_AVAILABLE)?
             .and_then(|raw| serde_json::from_str::<share_state::ResetRow>(&raw).ok())
+            .filter(|row| row.incarnation == incarnation)
             .unwrap_or_default();
         Ok((
             share_state::log_group(group, incarnation, reset.epoch),
@@ -856,7 +868,6 @@ impl Kafka {
         entry: &Shared,
         state: &mut SharePartition,
         topic: &Topic,
-        group: &str,
         topic_id: Uuid,
         partition: i32,
         update: Update,
@@ -977,9 +988,7 @@ impl Kafka {
             // the failure marks the share-partition, it is rebuilt from the
             // log, without the expiry.
             let _ = self
-                .share_log(
-                    entry, state, topic, group, topic_id, partition, expired, true,
-                )
+                .share_log(entry, state, topic, topic_id, partition, expired, true)
                 .await;
         }
     }
@@ -1031,7 +1040,7 @@ impl Kafka {
                 .map_err(|code| (code, None))?;
             changed = update.changes.clone();
             self.share_log(
-                &shared, &mut state, &topic, group, topic_id, partition, update, false,
+                &shared, &mut state, &topic, topic_id, partition, update, false,
             )
             .await
             .map_err(|code| (code, None))?
@@ -1236,9 +1245,79 @@ impl Kafka {
             if let Some(update) = state.release_member(&key.member, &settings.limits) {
                 let _ = self
                     .share_log(
-                        &shared, &mut state, &topic, &key.group, topic_id, partition, update, false,
+                        &shared, &mut state, &topic, topic_id, partition, update, false,
                     )
                     .await;
+            }
+        }
+    }
+
+    /// Publish what changed in the share-partitions this broker holds, for
+    /// `DescribeShareGroupOffsets` on the metadata leader (ADR 0026, step
+    /// 3): at most [`SUMMARY_BATCH`] rows per metadata command.
+    pub(super) async fn share_summaries(&self) {
+        let entries: Vec<(Key, Shared)> = match self.share.partitions.lock() {
+            Ok(partitions) => partitions
+                .iter()
+                .map(|(key, entry)| (key.clone(), Arc::clone(entry)))
+                .collect(),
+            Err(_) => return,
+        };
+        let mut rows = Vec::new();
+        for ((group, topic_id, partition), entry) in entries {
+            if entry.failed() {
+                continue;
+            }
+            let Ok(state) = entry.state.try_lock() else {
+                continue;
+            };
+            let (start, completed) = (state.start(), state.completed());
+            drop(state);
+            let Some(topic) = self
+                .topic_name_by_id(&topic_id)
+                .and_then(|name| self.topic(&name))
+            else {
+                continue;
+            };
+            let high_watermark = self
+                .partition_state(&topic, partition)
+                .map_or(0, |part| part.next_offset)
+                .max(self.wal_end(&topic, partition));
+            let summary = (start, completed, high_watermark);
+            let unchanged = entry
+                .published
+                .lock()
+                .is_ok_and(|published| *published == Some(summary));
+            if unchanged {
+                continue;
+            }
+            let Ok(value) = serde_json::to_string(&share_state::SummaryRow {
+                log_group: entry.log_group.clone(),
+                start,
+                completed,
+                high_watermark,
+            }) else {
+                continue;
+            };
+            let put = camus_metadata::Command::Put {
+                key: share_state::summary_key(&group, &topic.id, partition),
+                value,
+            };
+            rows.push((put, entry, summary));
+        }
+        while !rows.is_empty() {
+            let batch: Vec<_> = rows.drain(..rows.len().min(SUMMARY_BATCH)).collect();
+            let commands = batch.iter().map(|(put, ..)| put.clone()).collect();
+            if self
+                .meta_apply(camus_metadata::Command::Batch(commands))
+                .await
+                .is_ok()
+            {
+                for (_, entry, summary) in batch {
+                    if let Ok(mut published) = entry.published.lock() {
+                        *published = Some(summary);
+                    }
+                }
             }
         }
     }

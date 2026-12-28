@@ -27,6 +27,10 @@ pub fn log_group(group: &str, incarnation: u64, reset_epoch: u32) -> String {
 pub struct ResetRow {
     pub epoch: u32,
     pub start: Option<i64>,
+    /// The group incarnation it was written for: a group created again
+    /// ignores it.
+    #[serde(default)]
+    pub incarnation: u64,
 }
 
 /// The key of a share-partition's reset row.
