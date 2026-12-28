@@ -29,6 +29,7 @@ CAMUS_MINIO=1 cargo test --release -p camus-broker --test it <name>:: -- --ignor
 | `pipelined_throughput` | many in-flight requests per connection |
 | `tail_latency` | p99 and max under load |
 | `extent_cost` | object-store requests and bytes |
+| `ecosystem::share_consumers_against_apache_kafka` | share-group join and steady records/s against Kafka 4.4.0; needs `CAMUS_ECOSYSTEM=1`, not MinIO |
 | `camus-metadata --test write_throughput` | metadata group commit |
 | `cargo run --release -p camus-engine-bench` | fsync cost by storage engine (ADR 0011) |
 

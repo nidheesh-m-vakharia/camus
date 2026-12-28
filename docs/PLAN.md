@@ -15,7 +15,11 @@ idempotent produce and its admin APIs are in. Phase 5 transactions,
 `kafka-clients` 4.4.0, librdkafka, and franz-go pass the transaction,
 compaction, and ACL checks, and exercise the implemented admin APIs
 their libraries expose. The ADRs under `docs/adr/` are accepted, except
-0022, 0024, 0025, and 0026, which are proposed. 0018 is accepted and
+0022, 0024, and 0025, which are proposed. 0026 is accepted and built:
+KIP-932 share groups are advertised with `share.version` 1. Kafka 4.4.0's
+share tools and librdkafka's preview share consumer pass against Camus on
+`wal` and `r2` topics. Share state is logged in the WAL shard or the
+metadata group before a broker answers. 0018 is accepted and
 built through phase 2: a destination cluster mirrors a Camus topic with
 the source's offsets and bytes, copying sealed objects and transaction
 spans from the source bucket. It also syncs listed groups' offsets, and
