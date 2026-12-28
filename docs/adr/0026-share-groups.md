@@ -965,11 +965,12 @@ Step 4: advertised, 2026-12-28.
   their leave heartbeats land a few seconds later.
 - **librdkafka.** Its preview share consumer (librdkafka 2.15 and later)
   passes `it share_fetch::librdkafka_share_consumers_read_every_record_once`:
-  - two consumers, built from `tests/c/share_roundtrip.c` against the
-    installed librdkafka (2.16.0 when run), read each of 20 records exactly
-    once between them;
+  - two consumers, `tests/python/share_roundtrip.py` on confluent-kafka
+    2.16.1 (librdkafka 2.16.0), read each of 20 records exactly once between
+    them;
   - implicit acknowledgement, a commit, then close;
-  - the test skips without librdkafka 2.15+ and `pkg-config`.
+  - it uses the same `target/pykafka` venv as the other librdkafka tests,
+    so CI's clients job runs it.
 
   librdkafka has no RENEW yet, so that path is covered only by the Java
   client and the raw-protocol tests.
