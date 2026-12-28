@@ -489,6 +489,34 @@ pub enum Command {
         /// The term the leader built this share-partition's state in.
         term: u64,
     },
+    /// Remove stale share rows (ADR 0026, step 3): `share/` state, summary
+    /// and reset rows whose topic is gone or whose group was created again
+    /// or reset since. Each key is judged at apply, so a live row is never
+    /// removed. Sent only once every metadata member applies it.
+    ShareDrop {
+        /// Candidate keys.
+        keys: Vec<String>,
+    },
+    /// Which of a WAL shard's share keys, as `(topic id, partition, log
+    /// group)`, are stale, judged at this point of the log. Changes nothing;
+    /// a linearizable read for the shard leader's sweep.
+    ShareStale {
+        /// Candidate keys.
+        keys: Vec<(String, i32, String)>,
+    },
+    /// Reset share-partitions' state (`AlterShareGroupOffsets`,
+    /// `DeleteShareGroupOffsets`; ADR 0026, step 3): each `(topic id,
+    /// partition, start)` takes the next reset epoch, bumped at apply, and a
+    /// `start` of `None` (or `-1`) means `share.auto.offset.reset`. Refused
+    /// unless the group is still at `incarnation`.
+    ShareReset {
+        /// Share group.
+        group: String,
+        /// Its incarnation when the request was checked.
+        incarnation: u64,
+        /// The partitions to reset.
+        entries: Vec<(String, i32, Option<i64>)>,
+    },
 }
 
 impl Command {
@@ -1103,6 +1131,16 @@ mod command_tests {
             term: 1,
         };
         assert_eq!(first(&share)?, 44);
+        let drop = Command::ShareDrop { keys: Vec::new() };
+        assert_eq!(first(&drop)?, 45);
+        let stale = Command::ShareStale { keys: Vec::new() };
+        assert_eq!(first(&stale)?, 46);
+        let reset = Command::ShareReset {
+            group: "g".into(),
+            incarnation: 1,
+            entries: Vec::new(),
+        };
+        assert_eq!(first(&reset)?, 47);
         Ok(())
     }
 }

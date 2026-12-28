@@ -60,11 +60,13 @@ mod groups;
 mod scram;
 mod share;
 mod share_fetch;
+mod share_offsets;
 mod txn;
 
 pub use share::SHARE_GROUPS;
 pub use share_fetch::metrics as share_metrics;
 pub use share_fetch::SHARE_META_LOG;
+pub use share_fetch::SHARE_SWEEPS;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
@@ -2018,10 +2020,18 @@ impl Kafka {
             return;
         };
         let now = txn::now_ms();
-        for (key, _) in rows {
+        for (key, raw) in rows {
             let Some(group) = camus_metadata::groups::group_from_key(&key) else {
                 continue;
             };
+            // A share group has no committed offsets, and its record holds
+            // the incarnation its share state is logged under (ADR 0026):
+            // it never expires, as in Kafka.
+            let share = serde_json::from_str::<camus_metadata::groups::GroupRecord>(&raw)
+                .is_ok_and(|record| record.kind == "share");
+            if share {
+                continue;
+            }
             let applied = self
                 .node
                 .group_write(Command::ExpireOffsets {
@@ -2440,6 +2450,23 @@ impl Kafka {
             self.bucket.clone(),
             Arc::clone(&self.coordinator),
         ));
+        // Stale share state is swept (ADR 0026, step 3).
+        let sweep = Arc::clone(&self);
+        tokio::spawn(async move {
+            let every = share_fetch::sweep_interval();
+            loop {
+                tokio::time::sleep(every).await;
+                sweep.share_sweep().await;
+            }
+        });
+        // Share-partition summaries for DescribeShareGroupOffsets (ADR 0026).
+        let summaries = Arc::clone(&self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(share_fetch::SUMMARY_INTERVAL).await;
+                summaries.share_summaries().await;
+            }
+        });
         let flush = Arc::clone(&self);
         tokio::spawn(async move {
             loop {
@@ -2727,9 +2754,13 @@ impl Kafka {
         }
         // ShareFetch and ShareAcknowledge are served, unadvertised, only as
         // a preview until their state is logged (ADR 0026, step 2b).
-        let share_preview = matches!(key, ApiKey::ShareFetch | ApiKey::ShareAcknowledge)
-            && (1..=2).contains(&version)
-            && share_fetch::preview();
+        let share_preview = share_fetch::preview()
+            && match key {
+                ApiKey::ShareFetch | ApiKey::ShareAcknowledge => (1..=2).contains(&version),
+                ApiKey::DescribeShareGroupOffsets => (0..=1).contains(&version),
+                ApiKey::AlterShareGroupOffsets | ApiKey::DeleteShareGroupOffsets => version == 0,
+                _ => false,
+            };
         if !share_preview && !frame::is_implemented(key, version) {
             return Handled::Now(unsupported(key, version, header.correlation_id));
         }
@@ -2840,6 +2871,18 @@ impl Kafka {
                     .await
             }
             ApiKey::ShareAcknowledge => self.share_acknowledge(&header, &mut buf, &caller).await,
+            ApiKey::DescribeShareGroupOffsets => {
+                self.describe_share_group_offsets(&header, &mut buf, &caller)
+                    .await
+            }
+            ApiKey::AlterShareGroupOffsets => {
+                self.alter_share_group_offsets(&header, &mut buf, &caller)
+                    .await
+            }
+            ApiKey::DeleteShareGroupOffsets => {
+                self.delete_share_group_offsets(&header, &mut buf, &caller)
+                    .await
+            }
             _ => unsupported(key, version, header.correlation_id),
         })
     }

@@ -340,6 +340,8 @@ struct Group {
     consumer: bool,
     /// KIP-932 share group (ADR 0026).
     share: bool,
+    /// A share group's incarnation, stored with it (ADR 0026, step 3).
+    incarnation: u64,
     /// Target assignment at `generation`: member, topic id, partitions.
     target: BTreeMap<String, BTreeMap<String, Vec<i32>>>,
     /// Topic name to `(topic id, partitions)`, refreshed on each heartbeat.
@@ -364,6 +366,7 @@ impl Group {
             next_order: 0,
             consumer: false,
             share: false,
+            incarnation: 0,
             target: BTreeMap::new(),
             topic_cache: BTreeMap::new(),
         }
@@ -401,6 +404,7 @@ impl Group {
         group.next_order = group.members.len() as u64;
         group.consumer = record.kind == "consumer";
         group.share = record.kind == "share";
+        group.incarnation = record.incarnation;
         group.target = record.target.clone();
         if group.share {
             group.state = if group.members.is_empty() {
@@ -463,6 +467,7 @@ impl Group {
             },
             target: self.target.clone(),
             empty_since_ms: -1,
+            incarnation: self.incarnation,
         }
     }
 
@@ -1917,6 +1922,53 @@ impl Coordinator {
     /// A share group's state for `ShareGroupDescribe`, in the shape a
     /// KIP-848 group has. `None` when the group is unknown or not a share
     /// group.
+    /// A share group's incarnation and member count, for the share offset
+    /// APIs (ADR 0026, step 3). With `create`, a missing group is created
+    /// empty, as Kafka's `AlterShareGroupOffsets` does. A group of another
+    /// kind, or a missing one without `create`, is `GROUP_ID_NOT_FOUND`.
+    pub async fn share_offsets_group(
+        self: &Arc<Self>,
+        id: &str,
+        create: bool,
+    ) -> Result<(u64, usize), i16> {
+        let created = {
+            let mut groups = self
+                .groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match groups.get(id) {
+                Some(group) if !group.share => return Err(codes::GROUP_ID_NOT_FOUND),
+                Some(group) => return Ok((group.incarnation, group.members.len())),
+                None if !create => return Err(codes::GROUP_ID_NOT_FOUND),
+                None => {
+                    let mut group = Group::new();
+                    group.share = true;
+                    group.protocol_type = Some("share".into());
+                    group.state = State::Empty;
+                    group.incarnation = uuid::Uuid::new_v4().as_u64_pair().0.max(1);
+                    let record = group.record();
+                    groups.insert(id.to_string(), group);
+                    record
+                }
+            }
+        };
+        let incarnation = created.incarnation;
+        if let Err(code) = self.store.save(id.to_string(), created).await {
+            let mut groups = self
+                .groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if groups
+                .get(id)
+                .is_some_and(|group| group.incarnation == incarnation && group.members.is_empty())
+            {
+                groups.remove(id);
+            }
+            return Err(code);
+        }
+        Ok((incarnation, 0))
+    }
+
     pub fn describe_share(&self, id: &str) -> Option<ConsumerDescribed> {
         let groups = self
             .groups

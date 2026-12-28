@@ -689,6 +689,13 @@ fn apply_command(
             } => {
                 crate::share_state::apply(&read, &group, &topic_id, partition, start, &ranges, term)
             }
+            Command::ShareDrop { keys } => crate::share_state::drop_stale(&read, &keys),
+            Command::ShareStale { keys } => crate::share_state::which_stale(&read, &keys),
+            Command::ShareReset {
+                group,
+                incarnation,
+                entries,
+            } => crate::share_state::reset(&read, &group, incarnation, &entries),
             Command::AlterGroupConfigs { changes } => {
                 admin::group_configs(&read, &changes).and_then(admin::outcome)
             }

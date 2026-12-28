@@ -497,6 +497,19 @@ impl Machine {
         })
     }
 
+    /// Every share-partition key, at most [`SHARE_CAP`], with its parts.
+    pub fn share_keys(&self) -> Vec<(String, [u8; 16], i32, String)> {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state
+            .shares
+            .keys()
+            .filter_map(|key| {
+                let (topic_id, partition, group) = parse_share_key(key)?;
+                Some((key.clone(), topic_id, partition, group))
+            })
+            .collect()
+    }
+
     /// A share-partition's logged state, as applied here.
     pub fn share_state(
         &self,
@@ -1444,6 +1457,35 @@ fn apply_at(
                 stamp: None,
             }
         }
+        Command::ShareDrop { keys } => drop_shares(state, keys),
+    }
+}
+
+/// The parts of a share-partition key: topic id, partition, log group.
+fn parse_share_key(key: &str) -> Option<([u8; 16], i32, String)> {
+    let mut parts = key.splitn(3, '/');
+    let hex = parts.next()?;
+    let partition = parts.next()?.parse().ok()?;
+    let group = parts.next()?.to_string();
+    let mut topic_id = [0u8; 16];
+    for (at, byte) in topic_id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok()?;
+    }
+    Some((topic_id, partition, group))
+}
+
+/// Apply `ShareDrop`: remove these share-partitions' logged state.
+fn drop_shares(state: &mut State, keys: Vec<String>) -> Response {
+    for key in keys {
+        if state.shares.remove(&key).is_some() {
+            state.dirty.shares.insert(key);
+        }
+    }
+    Response {
+        base_offset: -1,
+        error_code: 0,
+        each: Vec::new(),
+        stamp: None,
     }
 }
 

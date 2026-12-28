@@ -151,8 +151,16 @@ expiries are logged, in the WAL shard for `wal` topics and in the metadata
 group for `r2` topics, and answered after that log's majority commit, so a
 restart or leader change keeps them, as in Kafka. As in Kafka, a lock
 expiry whose write fails still frees the record, so a failover just then
-can lose that delivery-count bump and allow one extra delivery. The share
-offset APIs are not served yet. Without the preview, a share consumer joins and is described, but
+can lose that delivery-count bump and allow one extra delivery. `DescribeShareGroupOffsets`, `AlterShareGroupOffsets` and
+`DeleteShareGroupOffsets` are served the same way, under the preview.
+Describe reads summaries that share-partition owners publish every 2
+seconds, so it can lag the live state by that much; Kafka's persisted start
+also lags by one write. Alter on a group that does not exist creates it, as
+in Kafka, and its emptiness is checked against the coordinator just before
+the write, not atomically with it. A share fetch for a group that has not
+joined with `ShareGroupHeartbeat` answers `LEADER_NOT_AVAILABLE`, which
+clients retry. Upgrading from a release before ADR 0026 step 3 discards
+preview share state. Without the preview, a share consumer joins and is described, but
 reads nothing.
 Group configs (`DescribeConfigs`, `IncrementalAlterConfigs`, and
 `AlterConfigs` on a group resource) cover the share configs Camus honors:
