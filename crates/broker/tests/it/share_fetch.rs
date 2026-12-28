@@ -922,13 +922,15 @@ fn a_new_metadata_leader_rebuilds_r2_share_state() -> TestResult {
     settle_three(&leader_addr, topic)?;
 
     nodes[leader].kill();
-    let survivors: Vec<&Node> = nodes.iter().filter(|node| node.id != meta).collect();
-    let new_meta = wait_settled(&survivors);
-    let new_leader = survivors
+    // An r2 partition is led by the metadata leader: wait for one that is
+    // not the broker just killed. Right after the kill the survivors still
+    // agree on it, so waiting for agreement alone is not enough.
+    let survivor = nodes
         .iter()
-        .find(|node| node.id == new_meta)
-        .ok_or("no new metadata leader")?;
-    let mut c = Member::new(&kafka_addr(new_leader), "member-c");
+        .find(|node| node.id != meta)
+        .ok_or("no survivor")?;
+    let (_, new_leader) = partition_leader(&kafka_addr(survivor), Some(meta));
+    let mut c = Member::new(&new_leader, "member-c");
     assert_eq!(
         fetch_until(&mut c, topic, Duration::from_secs(20))?,
         vec![(1, 1, 2)]
