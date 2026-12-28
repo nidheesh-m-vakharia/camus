@@ -1293,3 +1293,80 @@ fn an_empty_share_group_survives_offset_retention() -> TestResult {
     );
     Ok(())
 }
+
+/// librdkafka's preview share consumer (2.15 and later), built from
+/// `tests/c/share_roundtrip.c` with `pkg-config rdkafka`. `None` when
+/// librdkafka is missing or older, so the test skips.
+fn librdkafka_share_consumer(out: &std::path::Path) -> Option<std::path::PathBuf> {
+    let version = std::process::Command::new("pkg-config")
+        .args(["--modversion", "rdkafka"])
+        .output()
+        .ok()?;
+    let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next()?, parts.next()?);
+    if (major, minor) < (2, 15) {
+        return None;
+    }
+    let flags = std::process::Command::new("pkg-config")
+        .args(["--cflags", "--libs", "rdkafka"])
+        .output()
+        .ok()?;
+    let flags = String::from_utf8_lossy(&flags.stdout).to_string();
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/c/share_roundtrip.c");
+    let binary = out.join("share_roundtrip");
+    let built = std::process::Command::new("cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .args(flags.split_whitespace())
+        .status()
+        .ok()?;
+    built.success().then_some(binary)
+}
+
+/// Two librdkafka share consumers on one partition read every record
+/// exactly once between them (ADR 0026).
+#[test]
+fn librdkafka_share_consumers_read_every_record_once() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let Some(consumer) = librdkafka_share_consumer(dir.path()) else {
+        support::skipped("librdkafka share consumer; needs librdkafka 2.15+ and pkg-config");
+        return Ok(());
+    };
+    let node = logged_single(&dir.path().join("broker"))?;
+    let addr = kafka_addr(&node);
+    let produced: Vec<String> = (0..20).map(|index| format!("rec-{index}")).collect();
+    for value in &produced {
+        assert_eq!(produce(&addr, value).0, 0);
+    }
+    set_group_config(&addr, "share.auto.offset.reset", "earliest")?;
+    let children = (0..2)
+        .map(|_| {
+            std::process::Command::new(&consumer)
+                .args([addr.as_str(), TOPIC, GROUP, "20", "8"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut read = Vec::new();
+    let mut errors = String::new();
+    for child in children {
+        let output = child.wait_with_output()?;
+        read.extend(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.starts_with("rec-"))
+                .map(str::to_string),
+        );
+        errors.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    read.sort();
+    let mut want = produced;
+    want.sort();
+    assert_eq!(read, want, "every record exactly once:\n{errors}");
+    Ok(())
+}

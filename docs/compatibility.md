@@ -433,10 +433,10 @@ acceptance test. `-` means not run.
 | ListTransactions | 66 | 5 | 0-2 | implemented | pass | - | pass |
 | AllocateProducerIds | 67 | | broker-internal | unimplemented | - | - | - |
 | ConsumerGroupHeartbeat | 68 | 3 | 0-1 | implemented | pass | pass | pass |
-| ShareGroupHeartbeat | 76 | 3 | 1 | implemented (ADR 0026 step 1) | pass | - | - |
+| ShareGroupHeartbeat | 76 | 3 | 1 | implemented (ADR 0026 step 1) | pass | pass | - |
 | ShareGroupDescribe | 77 | 3 | 1 | implemented (ADR 0026 step 1) | pass | - | - |
-| ShareFetch | 78 | 3 | 1-2 | implemented (ADR 0026 step 2) | pass | - | - |
-| ShareAcknowledge | 79 | 3 | 1-2 | implemented (ADR 0026 step 2) | pass | - | - |
+| ShareFetch | 78 | 3 | 1-2 | implemented (ADR 0026 step 2) | pass | pass | - |
+| ShareAcknowledge | 79 | 3 | 1-2 | implemented (ADR 0026 step 2) | pass | pass | - |
 | DescribeShareGroupOffsets | 90 | 3 | 0-1 | implemented (ADR 0026 step 3) | pass | - | - |
 | AlterShareGroupOffsets | 91 | 3 | 0 | implemented (ADR 0026 step 3) | pass | - | - |
 | DeleteShareGroupOffsets | 92 | 3 | 0 | implemented (ADR 0026 step 3) | pass | - | - |

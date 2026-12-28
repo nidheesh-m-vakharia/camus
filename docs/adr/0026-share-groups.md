@@ -963,7 +963,15 @@ Step 4: advertised, 2026-12-28.
   because Kafka's tool refuses `durability.mode`.
 - After the consumers exit, the CLI's reset waits until the group is empty:
   their leave heartbeats land a few seconds later.
-- **Not yet:**
-  - librdkafka's preview share consumer;
-  - the benchmark against Kafka 4.4.0.
+- **librdkafka.** Its preview share consumer (librdkafka 2.15 and later)
+  passes `it share_fetch::librdkafka_share_consumers_read_every_record_once`:
+  - two consumers, built from `tests/c/share_roundtrip.c` against the
+    installed librdkafka (2.16.0 when run), read each of 20 records exactly
+    once between them;
+  - implicit acknowledgement, a commit, then close;
+  - the test skips without librdkafka 2.15+ and `pkg-config`.
+
+  librdkafka has no RENEW yet, so that path is covered only by the Java
+  client and the raw-protocol tests.
+- **Not yet:** the benchmark against Kafka 4.4.0.
 
