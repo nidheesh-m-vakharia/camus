@@ -82,7 +82,21 @@ fn three_processes_survive_losing_the_leader() {
         .iter()
         .map(|node| serde_json::json!({"id": node.id, "addr": node.addr}))
         .collect();
-    let init = post(&nodes[0].addr, "/admin/init", Value::Array(peers));
+    // Init waits for every voter to form; past reqwest's default 30 s on a
+    // loaded runner. It answers with an error past its own deadlines.
+    let init = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()
+        .and_then(|client| {
+            client
+                .post(format!("http://{}/admin/init", nodes[0].addr))
+                .json(&Value::Array(peers))
+                .send()
+        });
+    let init = match init {
+        Ok(init) => init,
+        Err(err) => panic!("init: {err:?}"),
+    };
     assert!(init.status().is_success(), "{}", init.text().unwrap());
 
     let (leader_id, leader_addr) = wait_leader(&nodes);
