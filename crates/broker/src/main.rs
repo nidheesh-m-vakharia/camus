@@ -476,6 +476,12 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
          # HELP camus_share_partitions_refused_total New share-partitions refused at the per-broker cap of 1,000.\n\
          # TYPE camus_share_partitions_refused_total counter\n\
          camus_share_partitions_refused_total {}\n\
+         # HELP camus_share_logged_partitions Share-partitions logged on the WAL shards this broker leads, as the last sweep counted.\n\
+         # TYPE camus_share_logged_partitions gauge\n\
+         camus_share_logged_partitions {}\n\
+         # HELP camus_share_swept_partitions_total Stale share-partitions the sweep removed from WAL shards this broker leads.\n\
+         # TYPE camus_share_swept_partitions_total counter\n\
+         camus_share_swept_partitions_total {}\n\
          # HELP camus_share_partitions Share-partitions held on this broker.\n\
          # TYPE camus_share_partitions gauge\n\
          camus_share_partitions {}\n\
@@ -566,6 +572,8 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
         kafka::share_metrics::ACQUIRED.load(Relaxed),
         kafka::share_metrics::LOCK_TIMEOUTS.load(Relaxed),
         kafka::share_metrics::PARTITIONS_REFUSED.load(Relaxed),
+        kafka::share_metrics::LOGGED.load(Relaxed),
+        kafka::share_metrics::SWEPT.load(Relaxed),
         kafka::share_metrics::PARTITIONS.load(Relaxed),
         kafka::share_metrics::SESSIONS.load(Relaxed),
         u64::from(kafka::STAMPED_OBJECTS.load(Relaxed)),
@@ -1005,6 +1013,12 @@ fn applies_share_updates_key(node: NodeId) -> String {
     format!("capability/applies-share-updates/{node}")
 }
 
+/// This broker applies the share sweep's commands: metadata `ShareDrop` and
+/// `ShareStale`, and WAL `ShareDrop` (ADR 0026, step 3).
+fn sweeps_share_state_key(node: NodeId) -> String {
+    format!("capability/sweeps-share-state/{node}")
+}
+
 /// Metadata key a broker writes once it reads WAL `StampedTermAppends` and
 /// applies metadata `StampExtentsAt` (ADR 0018, phase 3).
 fn reads_stamp_terms_key(node: NodeId) -> String {
@@ -1059,6 +1073,7 @@ async fn gate_stamps(admin: Arc<Admin>) {
         applies_group_configs_key(admin.node_id),
         logs_share_updates_key(admin.node_id),
         applies_share_updates_key(admin.node_id),
+        sweeps_share_state_key(admin.node_id),
     ];
     let clock_on = admin.settings.is_true("clock.stamps");
     let has = |key: String| admin.node.read_local(&key).ok().flatten().is_some();
@@ -1124,6 +1139,11 @@ async fn gate_stamps(admin: Arc<Admin>) {
                 .iter()
                 .all(|member| has(applies_share_updates_key(*member)));
         kafka::SHARE_META_LOG.store(share_meta, std::sync::atomic::Ordering::Release);
+        let sweeps = !members.is_empty()
+            && members
+                .iter()
+                .all(|member| has(sweeps_share_state_key(*member)));
+        kafka::SHARE_SWEEPS.store(sweeps, std::sync::atomic::Ordering::Release);
         let mut stamping = 0;
         let mut share_logging = 0;
         for (_, shard) in admin.wal.all() {
@@ -1149,6 +1169,12 @@ async fn gate_stamps(admin: Arc<Admin>) {
                     .iter()
                     .all(|member| has(logs_share_updates_key(*member)));
             shard.set_share_logging(logs_shares);
+            shard.set_share_drops(
+                !members.is_empty()
+                    && members
+                        .iter()
+                        .all(|member| has(sweeps_share_state_key(*member))),
+            );
             share_logging += u64::from(logs_shares);
             stamping += u64::from(all_read && clock_on);
         }

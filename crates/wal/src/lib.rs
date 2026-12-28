@@ -307,6 +307,13 @@ pub enum Command {
         /// under an earlier leadership may be stale.
         term: u64,
     },
+    /// Remove share-partitions' logged state that the metadata group judged
+    /// stale (ADR 0026, step 3), by key. Written only once every member
+    /// reads it.
+    ShareDrop {
+        /// Keys from [`Shard::share_keys`].
+        keys: Vec<String>,
+    },
 }
 
 /// One produce batch, before offsets are assigned.
@@ -419,6 +426,8 @@ pub struct Shard {
     /// Whether every member reads `ShareUpdate`. Off until the owner says
     /// so.
     share_logging: AtomicBool,
+    /// Whether every member reads `ShareDrop`. Off until the owner says so.
+    share_drops: AtomicBool,
 }
 
 /// A queued share update (ADR 0026, step 2b): resolves once its entry
@@ -954,6 +963,7 @@ impl Shard {
             proposed,
             stamp_terms,
             share_logging: AtomicBool::new(false),
+            share_drops: AtomicBool::new(false),
         })
     }
 
@@ -1250,6 +1260,33 @@ impl Shard {
     /// Whether share updates are logged here (ADR 0026, step 2b).
     pub fn share_logging(&self) -> bool {
         self.share_logging.load(Ordering::Acquire)
+    }
+
+    /// Drop stale share state, or not. The owner turns this on only while
+    /// every member reads `ShareDrop`.
+    pub fn set_share_drops(&self, on: bool) {
+        self.share_drops.store(on, Ordering::Release);
+    }
+
+    /// Every share-partition key this shard logs, at most 65,536, as
+    /// `(key, topic id, partition, log group)`.
+    pub fn share_keys(&self) -> Vec<(String, [u8; 16], i32, String)> {
+        self.machine.share_keys()
+    }
+
+    /// Remove share state judged stale. Only on the leader, and only while
+    /// every member reads `ShareDrop`.
+    pub async fn drop_shares(&self, keys: Vec<String>) -> Result<(), WriteError> {
+        if !self.share_drops.load(Ordering::Acquire) {
+            return Err(WriteError::Other(anyhow::anyhow!(
+                "share drops are not logged on this shard yet"
+            )));
+        }
+        self.raft
+            .client_write(Command::ShareDrop { keys })
+            .await
+            .map_err(|err| self.classify(err))?;
+        Ok(())
     }
 
     /// Queue a share update and return once it is in the Raft queue, in the
@@ -2104,6 +2141,18 @@ mod tests {
         set(2_900, 3_000)?;
         shard.set_stamping(false);
         assert_eq!(shard.frontier().await, None, "not stamping");
+        Ok(())
+    }
+
+    #[test]
+    fn share_drops_keep_their_log_position() -> anyhow::Result<()> {
+        let command = Command::ShareDrop {
+            keys: vec!["k".into()],
+        };
+        let bytes = camus_raft::codec::encode(&command)?;
+        assert_eq!(bytes.first(), Some(&8));
+        let back: Command = camus_raft::codec::decode(&bytes)?;
+        assert_eq!(back, command);
         Ok(())
     }
 

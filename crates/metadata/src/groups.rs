@@ -156,7 +156,11 @@ pub fn group_prefix() -> &'static str {
 
 /// Group id from a key under [`group_prefix`].
 pub fn group_from_key(key: &str) -> Option<String> {
-    let encoded = key.strip_prefix(group_prefix())?;
+    unhex(key.strip_prefix(group_prefix())?)
+}
+
+/// The text [`hex`] encoded.
+pub fn unhex(encoded: &str) -> Option<String> {
     let bytes = (0..encoded.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(encoded.get(at..at + 2)?, 16).ok())

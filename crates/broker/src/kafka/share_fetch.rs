@@ -270,6 +270,11 @@ pub mod metrics {
     pub static PARTITIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
     pub static PARTITIONS: AtomicU64 = AtomicU64::new(0);
     pub static SESSIONS: AtomicU64 = AtomicU64::new(0);
+    /// Share-partitions logged on the WAL shards this broker leads, as the
+    /// last sweep counted.
+    pub static LOGGED: AtomicU64 = AtomicU64::new(0);
+    /// Stale share-partitions the sweep removed from WAL shards.
+    pub static SWEPT: AtomicU64 = AtomicU64::new(0);
 }
 
 /// Count acknowledged records by type, once their acks took effect: only
@@ -313,6 +318,22 @@ fn count_ack(ty: i8, records: u64) {
     {
         counter.fetch_add(records, Ordering::Relaxed);
     }
+}
+
+/// Whether every metadata member applies `ShareDrop` and `ShareStale`, as
+/// the capability gate last found: the sweep runs only then.
+pub static SHARE_SWEEPS: AtomicBool = AtomicBool::new(false);
+
+/// Keys offered to one drop or judgement.
+const SWEEP_BATCH: usize = 1024;
+
+/// How often the sweep runs: `CAMUS_SHARE_SWEEP_MS`, a minute by default.
+pub(super) fn sweep_interval() -> Duration {
+    let ms = std::env::var("CAMUS_SHARE_SWEEP_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(60_000);
+    Duration::from_millis(ms)
 }
 
 /// Whether every metadata member applies `ShareUpdate`, as the capability
@@ -1320,6 +1341,75 @@ impl Kafka {
                 }
             }
         }
+    }
+
+    /// Remove share state that is stale (ADR 0026, step 3): rows whose
+    /// topic is gone or whose group was created again or reset since. The
+    /// metadata group judges every key at its point in the log, so a live
+    /// row is never removed, and a stale one can never become live again.
+    pub(super) async fn share_sweep(&self) {
+        if !SHARE_SWEEPS.load(Ordering::Acquire) {
+            return;
+        }
+        if self.leader() {
+            let mut keys = Vec::new();
+            for prefix in ["share/", "share-summary/", "share-reset/"] {
+                keys.extend(
+                    self.node
+                        .scan_local(prefix)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(key, _)| key),
+                );
+            }
+            for chunk in keys.chunks(SWEEP_BATCH) {
+                let _ = self
+                    .node
+                    .apply(camus_metadata::Command::ShareDrop {
+                        keys: chunk.to_vec(),
+                    })
+                    .await;
+            }
+        }
+        let mut rows = 0u64;
+        for (_, shard) in self.wal.all() {
+            if !shard.is_leader() {
+                continue;
+            }
+            let keys = shard.share_keys();
+            rows += keys.len() as u64;
+            for chunk in keys.chunks(SWEEP_BATCH) {
+                let candidates: Vec<(String, i32, String)> = chunk
+                    .iter()
+                    .map(|(_, topic_id, partition, log_group)| {
+                        (
+                            Uuid::from_bytes(*topic_id).to_string(),
+                            *partition,
+                            log_group.clone(),
+                        )
+                    })
+                    .collect();
+                let Ok(judged) = self
+                    .meta_apply(camus_metadata::Command::ShareStale { keys: candidates })
+                    .await
+                else {
+                    continue;
+                };
+                let positions: Vec<usize> = judged
+                    .value
+                    .and_then(|value| serde_json::from_str(&value).ok())
+                    .unwrap_or_default();
+                let stale: Vec<String> = positions
+                    .iter()
+                    .filter_map(|position| chunk.get(*position).map(|key| key.0.clone()))
+                    .collect();
+                if !stale.is_empty() && shard.drop_shares(stale.clone()).await.is_ok() {
+                    rows = rows.saturating_sub(stale.len() as u64);
+                    metrics::SWEPT.fetch_add(stale.len() as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        metrics::LOGGED.store(rows, Ordering::Relaxed);
     }
 
     /// A connection closed: end the share session it opened last.

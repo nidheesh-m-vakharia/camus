@@ -66,6 +66,7 @@ mod txn;
 pub use share::SHARE_GROUPS;
 pub use share_fetch::metrics as share_metrics;
 pub use share_fetch::SHARE_META_LOG;
+pub use share_fetch::SHARE_SWEEPS;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
@@ -2441,6 +2442,15 @@ impl Kafka {
             self.bucket.clone(),
             Arc::clone(&self.coordinator),
         ));
+        // Stale share state is swept (ADR 0026, step 3).
+        let sweep = Arc::clone(&self);
+        tokio::spawn(async move {
+            let every = share_fetch::sweep_interval();
+            loop {
+                tokio::time::sleep(every).await;
+                sweep.share_sweep().await;
+            }
+        });
         // Share-partition summaries for DescribeShareGroupOffsets (ADR 0026).
         let summaries = Arc::clone(&self);
         tokio::spawn(async move {

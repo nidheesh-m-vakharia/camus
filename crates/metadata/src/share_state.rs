@@ -132,6 +132,156 @@ pub fn apply(
     })
 }
 
+/// The group name, incarnation and reset epoch a log group was named from.
+pub fn parse_log_group(log_group: &str) -> Option<(&str, u64, u32)> {
+    let mut parts = log_group.rsplitn(3, '/');
+    let epoch = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let incarnation = u64::from_str_radix(parts.next()?, 16).ok()?;
+    Some((parts.next()?, incarnation, epoch))
+}
+
+/// The log group `group`'s state on a partition is logged under now.
+fn current_log_group(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    group: &str,
+    topic_id: &str,
+    partition: i32,
+) -> Result<String, String> {
+    let incarnation = get(&crate::groups::group_key(group))?
+        .and_then(|raw| serde_json::from_str::<crate::groups::GroupRecord>(&raw).ok())
+        .map_or(0, |record| record.incarnation);
+    let epoch = get(&reset_key(group, topic_id, partition))?
+        .and_then(|raw| serde_json::from_str::<ResetRow>(&raw).ok())
+        .filter(|row| row.incarnation == incarnation)
+        .map_or(0, |row| row.epoch);
+    Ok(log_group(group, incarnation, epoch))
+}
+
+/// Whether share state logged as `topic_id`, `partition`, `log_group` is
+/// stale: its topic is gone, or its group was created again or reset since.
+/// Generations only move forward, so stale state never becomes live again.
+pub fn stale(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    topic_id: &str,
+    partition: i32,
+    log_group: &str,
+) -> Result<bool, String> {
+    if get(&format!("id/{topic_id}"))?.is_none() {
+        return Ok(true);
+    }
+    let Some((group, ..)) = parse_log_group(log_group) else {
+        return Ok(true);
+    };
+    Ok(current_log_group(get, group, topic_id, partition)? != log_group)
+}
+
+/// Apply one `ShareDrop`: remove the metadata share rows among `keys` that
+/// are stale at this point of the log. `share/` rows lower the row count.
+/// A summary row is stale when its state is; a reset row when its group
+/// was created again or its topic is gone.
+pub fn drop_stale(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    keys: &[String],
+) -> Result<Outcome, String> {
+    let mut del = Vec::new();
+    let mut dropped_rows: u64 = 0;
+    for key in keys {
+        let gone = if let Some(rest) = key.strip_prefix("share/") {
+            let mut parts = rest.splitn(3, '/');
+            match (
+                parts.next(),
+                parts.next().and_then(|p| p.parse::<i32>().ok()),
+                parts.next(),
+            ) {
+                (Some(topic_id), Some(partition), Some(log_group)) => {
+                    let stale = get(key)?.is_some() && stale(get, topic_id, partition, log_group)?;
+                    dropped_rows += u64::from(stale);
+                    stale
+                }
+                _ => false,
+            }
+        } else if key.starts_with("share-summary/") {
+            match get(key)?.and_then(|raw| serde_json::from_str::<SummaryRow>(&raw).ok()) {
+                Some(row) => {
+                    let mut parts = key.splitn(4, '/').skip(2);
+                    match (
+                        parts.next(),
+                        parts.next().and_then(|p| p.parse::<i32>().ok()),
+                    ) {
+                        (Some(topic_id), Some(partition)) => {
+                            stale(get, topic_id, partition, &row.log_group)?
+                        }
+                        _ => false,
+                    }
+                }
+                None => false,
+            }
+        } else if key.starts_with("share-reset/") {
+            match get(key)?.and_then(|raw| serde_json::from_str::<ResetRow>(&raw).ok()) {
+                Some(row) => {
+                    let mut parts = key.splitn(4, '/').skip(1);
+                    let group = parts.next().and_then(crate::groups::unhex);
+                    let topic_id = parts.next();
+                    match (group, topic_id) {
+                        (Some(group), Some(topic_id)) => {
+                            let incarnation = get(&crate::groups::group_key(&group))?
+                                .and_then(|raw| {
+                                    serde_json::from_str::<crate::groups::GroupRecord>(&raw).ok()
+                                })
+                                .map_or(0, |record| record.incarnation);
+                            get(&format!("id/{topic_id}"))?.is_none()
+                                || row.incarnation != incarnation
+                        }
+                        _ => false,
+                    }
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        if gone {
+            del.push(key.clone());
+        }
+    }
+    let mut put = Vec::new();
+    if dropped_rows > 0 {
+        let count: u64 = get(COUNT_KEY)?
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(0);
+        put.push((
+            COUNT_KEY.to_string(),
+            count.saturating_sub(dropped_rows).to_string(),
+        ));
+    }
+    Ok(Outcome::Change {
+        put,
+        del,
+        value: None,
+    })
+}
+
+/// Apply one `ShareStale`: which of a WAL shard's share keys, given as
+/// `(topic id, partition, log group)`, are stale. Changes nothing; the
+/// answer is the stale positions, as JSON.
+pub fn which_stale(
+    get: &dyn Fn(&str) -> Result<Option<String>, String>,
+    keys: &[(String, i32, String)],
+) -> Result<Outcome, String> {
+    let mut positions = Vec::new();
+    for (position, (topic_id, partition, log_group)) in keys.iter().enumerate() {
+        if stale(get, topic_id, *partition, log_group)? {
+            positions.push(position);
+        }
+    }
+    let value = serde_json::to_string(&positions).map_err(|err| err.to_string())?;
+    Ok(Outcome::Change {
+        put: Vec::new(),
+        del: Vec::new(),
+        value: Some(value),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +353,49 @@ mod tests {
             apply(&broken, "g", "t", 0, 0, &[range], 1)?,
             Outcome::Reject(REFUSED)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_state_is_judged_from_topics_groups_and_resets() -> Result<(), String> {
+        use std::collections::HashMap;
+        let mut kv: HashMap<String, String> = HashMap::new();
+        kv.insert("id/t".into(), "orders".into());
+        let record = crate::groups::GroupRecord {
+            incarnation: 7,
+            ..Default::default()
+        };
+        kv.insert(
+            crate::groups::group_key("g"),
+            serde_json::to_string(&record).map_err(|err| err.to_string())?,
+        );
+        let judge = |kv: &HashMap<String, String>, log: &str| {
+            let get = |key: &str| Ok(kv.get(key).cloned());
+            stale(&get, "t", 0, log)
+        };
+        assert!(
+            !judge(&kv, &log_group("g", 7, 0))?,
+            "the current state is live"
+        );
+        assert!(judge(&kv, &log_group("g", 6, 0))?, "an earlier incarnation");
+        // A reset moves the partition to epoch 1.
+        let reset = ResetRow {
+            epoch: 1,
+            start: Some(3),
+            incarnation: 7,
+        };
+        kv.insert(
+            reset_key("g", "t", 0),
+            serde_json::to_string(&reset).map_err(|err| err.to_string())?,
+        );
+        assert!(
+            judge(&kv, &log_group("g", 7, 0))?,
+            "the state before the reset"
+        );
+        assert!(!judge(&kv, &log_group("g", 7, 1))?);
+        // The topic is deleted.
+        kv.remove("id/t");
+        assert!(judge(&kv, &log_group("g", 7, 1))?);
         Ok(())
     }
 }

@@ -1190,3 +1190,55 @@ fn a_share_group_created_again_starts_fresh() -> TestResult {
     );
     Ok(())
 }
+
+/// The gauge `name` on `node`, once it reads `want`.
+fn wait_gauge_at(node: &Node, name: &str, want: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let prefix = format!("{name} ");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let body = reqwest::blocking::get(format!("http://{}/metrics", node.http))
+            .ok()
+            .and_then(|response| response.text().ok())
+            .unwrap_or_default();
+        let value = body
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        if value == Some(want) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{name} is {value:?}, wanted {want}").into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The sweep removes share state an offset delete replaced, and keeps the
+/// live state.
+#[test]
+fn the_sweep_removes_replaced_share_state() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = single(dir.path(), preview().env("CAMUS_SHARE_SWEEP_MS", "300"));
+    wait_share_logging(&node)?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    // Delete needs the group to exist and be empty.
+    assert_eq!(heartbeat(&addr, "member-a", 0)?, 0);
+    assert_eq!(heartbeat(&addr, "member-a", -1)?, 0);
+    set_group_config(&addr, "share.auto.offset.reset", "earliest")?;
+    settle_three(&addr, topic)?;
+    wait_gauge_at(&node, "camus_share_logged_partitions", 1)?;
+    described_until(&addr, (1, 1))?;
+    assert_eq!(delete_offsets(&addr), (0, Some(0), None));
+    // A fetch after the delete logs the partition under its new name.
+    let mut b = Member::new(&addr, "member-b");
+    let got = fetch_until(&mut b, topic, Duration::from_secs(10))?;
+    assert!(!got.is_empty());
+    let first = got.first().map(|range| range.0).unwrap_or(-1);
+    b.acknowledge(topic, &[(first, first, ACCEPT)]);
+    // The replaced state goes; the live state stays.
+    wait_gauge_at(&node, "camus_share_swept_partitions_total", 1)?;
+    wait_gauge_at(&node, "camus_share_logged_partitions", 1)?;
+    Ok(())
+}
