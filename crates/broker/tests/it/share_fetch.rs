@@ -772,7 +772,36 @@ fn txn_batch(
 fn a_read_committed_group_never_gets_aborted_records() -> TestResult {
     let dir = tempfile::tempdir()?;
     let node = logged_single(dir.path())?;
+    read_committed_case(&kafka_addr(&node))
+}
+
+/// The same on an `r2` topic, whose share state is in the metadata group.
+/// Needs MinIO.
+#[test]
+fn an_r2_read_committed_group_never_gets_aborted_records() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("r2 read_committed share fetch; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let node = r2_single(root.path())?;
+    read_committed_case(&kafka_addr(&node))
+}
+
+/// One broker with an `r2` `TOPIC`, once its share state is logged.
+fn r2_single(dir: &std::path::Path) -> Result<Node, Box<dyn std::error::Error>> {
+    let node = Node::with(1, dir, preview());
+    init(std::slice::from_ref(&node), &[1]);
+    wait_settled(&[&node]);
     let addr = kafka_addr(&node);
+    create_topic(&addr, "r2");
+    partition_leader(&addr, None);
+    wait_gauge(&node, "camus_share_metadata_logging")?;
+    Ok(node)
+}
+
+fn read_committed_case(addr: &str) -> TestResult {
+    let addr = addr.to_string();
     let topic = topic_id(&addr)?;
     set_group_config(&addr, "share.isolation.level", "read_committed")?;
     let mut a = Member::new(&addr, "member-a");
@@ -834,5 +863,75 @@ fn share_metrics_count_acknowledgements_and_records() -> TestResult {
     assert!(value("camus_share_fetch_requests_total ").is_some_and(|n| n >= 2));
     assert!(value("camus_share_acknowledge_requests_total ").is_some_and(|n| n >= 1));
     assert_eq!(value("camus_share_partitions "), Some(1));
+    Ok(())
+}
+
+/// While a metadata member has not said it applies share updates, an `r2`
+/// topic is refused with a retriable error rather than served from memory.
+#[test]
+fn an_r2_topic_is_refused_until_metadata_logs_share_updates() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let node = Node::with(
+        1,
+        root.path(),
+        preview().env("CAMUS_FAILPOINT", "no-stamp-capability"),
+    );
+    init(std::slice::from_ref(&node), &[1]);
+    wait_settled(&[&node]);
+    let addr = kafka_addr(&node);
+    create_topic(&addr, "r2");
+    let topic = topic_id(&addr)?;
+    let mut a = Member::new(&addr, "member-a");
+    let response = a.fetch(topic, &[], 0);
+    assert_eq!(response.error_code, 0);
+    let code = response
+        .responses
+        .first()
+        .and_then(|topic| topic.partitions.first())
+        .map(|partition| partition.error_code);
+    assert_eq!(code, Some(LEADER_NOT_AVAILABLE));
+    Ok(())
+}
+
+/// The metadata leader, which leads `r2` share-partitions, dies after the
+/// acknowledgements; the new one rebuilds from the metadata log. Needs
+/// MinIO.
+#[test]
+fn a_new_metadata_leader_rebuilds_r2_share_state() -> TestResult {
+    if std::env::var("CAMUS_MINIO").ok().as_deref() != Some("1") {
+        support::skipped("r2 share failover; set CAMUS_MINIO=1");
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let mut nodes: Vec<Node> = (1..=3)
+        .map(|id| Node::with(id, &root.path().join(format!("node-{id}")), preview()))
+        .collect();
+    init(&nodes, &[1, 2, 3]);
+    let meta = wait_settled(&nodes.iter().collect::<Vec<_>>());
+    let leader = nodes
+        .iter()
+        .position(|node| node.id == meta)
+        .ok_or("no metadata leader")?;
+    let leader_addr = kafka_addr(&nodes[leader]);
+    create_topic(&leader_addr, "r2");
+    partition_leader(&leader_addr, None);
+    for node in &nodes {
+        wait_gauge(node, "camus_share_metadata_logging")?;
+    }
+    let topic = topic_id(&leader_addr)?;
+    settle_three(&leader_addr, topic)?;
+
+    nodes[leader].kill();
+    let survivors: Vec<&Node> = nodes.iter().filter(|node| node.id != meta).collect();
+    let new_meta = wait_settled(&survivors);
+    let new_leader = survivors
+        .iter()
+        .find(|node| node.id == new_meta)
+        .ok_or("no new metadata leader")?;
+    let mut c = Member::new(&kafka_addr(new_leader), "member-c");
+    assert_eq!(
+        fetch_until(&mut c, topic, Duration::from_secs(20))?,
+        vec![(1, 1, 2)]
+    );
     Ok(())
 }

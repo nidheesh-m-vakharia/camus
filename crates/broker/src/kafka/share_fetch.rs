@@ -258,15 +258,34 @@ pub mod metrics {
     pub static SESSIONS: AtomicU64 = AtomicU64::new(0);
 }
 
-/// Count acknowledged records by type, once their acks took effect.
-fn count_acks(acks: &[AckBatch]) {
+/// Count acknowledged records by type, once their acks took effect: only
+/// offsets the acks changed (`changed`), so skipped ones do not count.
+/// A renew changes no logged state, so renews count as requested.
+fn count_acks(acks: &[AckBatch], changed: &[camus_share::Change]) {
+    let overlap = |first: i64, last: i64| -> u64 {
+        changed
+            .iter()
+            .map(|change| {
+                let low = first.max(change.first);
+                let high = last.min(change.last);
+                u64::try_from(high - low + 1).unwrap_or(0)
+            })
+            .sum()
+    };
     for ack in acks {
-        let span = u64::try_from(ack.last - ack.first + 1).unwrap_or(0);
+        let mut segment = |first: i64, last: i64, ty: i8| {
+            let records = if ty == 4 {
+                u64::try_from(last - first + 1).unwrap_or(0)
+            } else {
+                overlap(first, last)
+            };
+            count_ack(ty, records);
+        };
         match ack.types.as_slice() {
-            [ty] => count_ack(*ty, span),
+            [ty] => segment(ack.first, ack.last, *ty),
             types => {
-                for ty in types {
-                    count_ack(*ty, 1);
+                for (offset, ty) in (ack.first..=ack.last).zip(types) {
+                    segment(offset, offset, *ty);
                 }
             }
         }
@@ -696,12 +715,19 @@ impl Kafka {
                     .linearizable()
                     .await
                     .map_err(|_| NOT_LEADER_OR_FOLLOWER)?;
+                // A read error or a row that does not parse is an error, not
+                // "nothing logged": that would restart the group at
+                // share.auto.offset.reset and skip records.
                 let raw = self
                     .node
                     .read_local(&share_state::key(&topic.id, partition, group))
-                    .ok()
-                    .flatten();
-                Ok(share_state::parse(raw.as_deref()))
+                    .map_err(|_| LEADER_NOT_AVAILABLE)?;
+                match raw {
+                    None => Ok(None),
+                    Some(raw) => share_state::parse(Some(&raw))
+                        .map(Some)
+                        .ok_or(UNKNOWN_SERVER_ERROR),
+                }
             }
         }
     }
@@ -954,6 +980,7 @@ impl Kafka {
             Some(shared) if self.share_current(&shared, &topic, partition) => shared,
             _ => return Err((UNKNOWN_TOPIC_OR_PARTITION, None)),
         };
+        let mut changed = Vec::new();
         let seq = {
             let mut state = shared.state.lock().await;
             self.share_expire(
@@ -963,6 +990,7 @@ impl Kafka {
             let update = state
                 .acknowledge(member, acks, &settings.limits, Instant::now())
                 .map_err(|code| (code, None))?;
+            changed = update.changes.clone();
             self.share_log(
                 &shared, &mut state, &topic, group, topic_id, partition, update, false,
             )
@@ -973,7 +1001,7 @@ impl Kafka {
         if let Some(seq) = seq {
             shared.committed(seq).await.map_err(|code| (code, None))?;
         }
-        count_acks(acks);
+        count_acks(acks, &changed);
         Ok(())
     }
 
@@ -1268,6 +1296,8 @@ impl Kafka {
         let context = match context {
             Ok(context) => context,
             Err(code) => {
+                // An epoch 0 refusal may have closed the old session.
+                self.share.count_sessions();
                 if code == camus_share::codes::SHARE_SESSION_LIMIT_REACHED {
                     // Kafka answers this after `max_wait_ms` (section 1.3).
                     let wait = u64::try_from(request.max_wait_ms.max(0)).unwrap_or(0);

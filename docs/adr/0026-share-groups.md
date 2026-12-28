@@ -756,11 +756,27 @@ Step 2b, part 2: share state for `r2` topics, 2026-12-27.
 - Every metadata member must write `capability/applies-share-updates/{node}`
   before `r2` share-partitions are served. Until then they answer
   `LEADER_NOT_AVAILABLE`. `camus_share_metadata_logging` shows the gate.
+- **Capped.** At most 65,536 share-partition rows, counted under
+  `share-count`, as each WAL shard caps its own; a new row past that is
+  refused with `UNKNOWN_SERVER_ERROR`. Rows are removed when their topic or
+  group is deleted (step 3).
+- **Unreadable rows are errors.** A stored row that doesn't parse is
+  refused at apply, never overwritten. A rebuild that can't read or parse
+  it answers a retriable error rather than restarting the group at
+  `share.auto.offset.reset`, which would skip records.
+- **Cost.** `r2` acks and expiries share the metadata group commit with
+  `r2` publishes and offset commits, one command per partition per request.
+  That is the class of latency an `r2` produce already pays (ADR 0005).
+  Under heavy share traffic it delays those writes too. Each share-partition
+  keeps at most 1,024 updates in flight.
 - Share state is no longer kept in memory only, for either topic kind.
 - Tests:
   - metadata: updates merge, a stale term is refused, and log position 44
     is pinned;
-  - `it share_fetch::r2_acknowledgements_survive_a_restart` (MinIO).
+  - `it share_fetch::`:
+    - `r2_acknowledgements_survive_a_restart`, with MinIO;
+    - a new metadata leader rebuilds `r2` share state, with MinIO;
+    - an `r2` topic is refused until metadata logs share updates.
 
 Step 2c: throttling, `read_committed`, metrics, 2026-12-27.
 
@@ -771,6 +787,7 @@ Step 2c: throttling, `read_committed`, metrics, 2026-12-27.
     with a limit of 6 a rejected 500-record batch goes 500, 500, 500, 250,
     125.
   - A record whose next delivery is its last (`limit > 2`) goes alone.
+  - A halved take stays inside the log batch it was halved from.
   - Either ends that acquisition, new records included. A throttled run
     behind records already taken waits for the next fetch.
   - One deviation: Kafka halves its cached batch, while Camus halves the log
@@ -782,6 +799,10 @@ Step 2c: throttling, `read_committed`, metrics, 2026-12-27.
     `acquired_records`, and keeps the marker offset for a gap ack.
   - A hole that also spans compacted offsets holds no records there, so
     archiving it loses nothing.
+  - Archiving splits runs around each aborted range, so a `read_committed`
+    acquisition can add more than the usual six runs. Only this call's
+    acquired offsets stay split, so the total stays within the in-flight
+    record cap.
   - A rebuilt share-partition finds the offsets available, and the next
     `read_committed` fetch archives them again, as in Kafka.
 - **Metrics** (`docs/metrics.md`):
@@ -803,6 +824,6 @@ Step 2c: throttling, `read_committed`, metrics, 2026-12-27.
   - `it share_fetch::`:
     - a `read_committed` group never gets aborted records, with a
       transactional producer that commits, aborts three records, and
-      commits;
+      commits, on a `wal` topic and, with MinIO, an `r2` topic;
     - the metrics count acknowledgements and records.
 

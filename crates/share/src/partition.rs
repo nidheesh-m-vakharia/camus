@@ -365,17 +365,19 @@ impl SharePartition {
                     if !out.is_empty() {
                         break;
                     }
+                    let batch = batches
+                        .iter()
+                        .find(|batch| batch.base <= offset && offset <= batch.last);
                     let cap = if last_attempt {
                         1
                     } else {
-                        let batch = batches
-                            .iter()
-                            .find(|batch| batch.base <= offset && offset <= batch.last);
                         let size = batch.map_or(len, |batch| batch.last - batch.base + 1);
                         let shift = u32::from(count - throttle + 1);
                         size.checked_shr(shift).unwrap_or(0).max(1)
                     };
-                    let take = cap.min(left).min(len);
+                    // Within the log batch it was halved from.
+                    let in_batch = batch.map_or(len, |batch| batch.last - offset + 1);
+                    let take = cap.min(left).min(len).min(in_batch);
                     if take < len {
                         self.split(offset + take);
                     }
