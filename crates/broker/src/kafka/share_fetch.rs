@@ -3,10 +3,8 @@
 //! `SharePartitionManager` and `KafkaApis` as recorded in
 //! `docs/kafka-share-fetch-port.md` (section numbers below refer to it).
 //!
-//! A preview: served only with `CAMUS_SHARE_FETCH_PREVIEW=1`, and never
-//! listed in `ApiVersions`. Share state is logged, in the WAL shard for a
-//! `wal` topic and in the metadata group for an `r2` one, and never kept
-//! unlogged.
+//! Share state is logged, in the WAL shard for a `wal` topic and in the
+//! metadata group for an `r2` one, and never kept unlogged.
 //!
 //! - A share-partition lives on the broker that leads its partition: the
 //!   WAL shard leader for a `wal` topic, the metadata leader for an `r2`
@@ -30,7 +28,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -86,12 +84,6 @@ pub(super) const MAX_GROUP_ID_BYTES: usize = 255;
 /// The fetch version `fetch_partition` reads as: past preferred read
 /// replicas, which share fetch never uses (it passes no rack anyway).
 const READ_VERSION: i16 = 17;
-
-/// Whether the preview is on: `CAMUS_SHARE_FETCH_PREVIEW=1`.
-pub(super) fn preview() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CAMUS_SHARE_FETCH_PREVIEW").as_deref() == Ok("1"))
-}
 
 type Key = (String, Uuid, i32);
 /// A partition's ack result: its code and, when this broker does not lead

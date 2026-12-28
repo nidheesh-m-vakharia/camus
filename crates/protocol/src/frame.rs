@@ -196,6 +196,31 @@ const IMPLEMENTED: &[ImplementedApi] = &[
         max: 1,
     },
     ImplementedApi {
+        key: ApiKey::ShareFetch,
+        min: 1,
+        max: 2,
+    },
+    ImplementedApi {
+        key: ApiKey::ShareAcknowledge,
+        min: 1,
+        max: 2,
+    },
+    ImplementedApi {
+        key: ApiKey::DescribeShareGroupOffsets,
+        min: 0,
+        max: 1,
+    },
+    ImplementedApi {
+        key: ApiKey::AlterShareGroupOffsets,
+        min: 0,
+        max: 0,
+    },
+    ImplementedApi {
+        key: ApiKey::DeleteShareGroupOffsets,
+        min: 0,
+        max: 0,
+    },
+    ImplementedApi {
         key: ApiKey::InitProducerId,
         min: 0,
         max: 4,

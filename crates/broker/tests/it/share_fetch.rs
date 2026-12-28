@@ -1,7 +1,7 @@
-//! KIP-932 share fetch, step 2 of ADR 0026, served as a preview with
-//! `CAMUS_SHARE_FETCH_PREVIEW=1`: members acquire records with `ShareFetch`,
-//! settle them with `ShareAcknowledge`, and a released or abandoned record
-//! goes to another member with its delivery count raised.
+//! KIP-932 share fetch (ADR 0026): members acquire records with
+//! `ShareFetch`, settle them with `ShareAcknowledge`, and a released or
+//! abandoned record goes to another member with its delivery count raised;
+//! share group offsets are described, altered and deleted.
 
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -65,7 +65,7 @@ const UNKNOWN_TOPIC_ID: i16 = 100;
 const LEADER_NOT_AVAILABLE: i16 = 5;
 
 fn preview() -> Opts {
-    Opts::default().env("CAMUS_SHARE_FETCH_PREVIEW", "1")
+    Opts::default()
 }
 
 /// One broker with the preview on, once its shard logs share updates: until
@@ -322,11 +322,13 @@ fn share_sessions_check_their_epochs() -> TestResult {
     Ok(())
 }
 
+/// The share APIs are advertised, with Kafka's version ranges, and
+/// `share.version` is finalized at level 1: share groups, without the
+/// dead-letter queue level 2 would claim.
 #[test]
-fn share_fetch_stays_unadvertised() -> TestResult {
-    // With the preview on, it is served but not listed.
+fn share_apis_are_advertised_with_share_version_1() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let node = logged_single(dir.path())?;
+    let node = single(dir.path(), Opts::default());
     let addr = kafka_addr(&node);
     let mut stream = connect(&addr);
     send(
@@ -336,24 +338,29 @@ fn share_fetch_stays_unadvertised() -> TestResult {
         &ApiVersionsRequest::default(),
     );
     let versions = recv::<ApiVersionsResponse>(&mut stream, 3);
-    for key in [ApiKey::ShareFetch, ApiKey::ShareAcknowledge] {
-        assert!(
-            !versions
-                .api_keys
-                .iter()
-                .any(|api| api.api_key == key as i16),
-            "{key:?} is advertised"
-        );
+    for (key, min, max) in [
+        (ApiKey::ShareFetch, 1, 2),
+        (ApiKey::ShareAcknowledge, 1, 2),
+        (ApiKey::DescribeShareGroupOffsets, 0, 1),
+        (ApiKey::AlterShareGroupOffsets, 0, 0),
+        (ApiKey::DeleteShareGroupOffsets, 0, 0),
+    ] {
+        let api = versions
+            .api_keys
+            .iter()
+            .find(|api| api.api_key == key as i16)
+            .ok_or(format!("{key:?} is not advertised"))?;
+        assert_eq!((api.min_version, api.max_version), (min, max), "{key:?}");
     }
-    drop(node);
-
-    // Without it, it is not served.
-    let dir = tempfile::tempdir()?;
-    let node = single(dir.path(), Opts::default());
-    let addr = kafka_addr(&node);
-    let topic = topic_id(&addr)?;
-    let mut member = Member::new(&addr, "member-a");
-    assert_eq!(member.fetch(topic, &[], 0).error_code, UNSUPPORTED_VERSION);
+    let finalized = versions
+        .finalized_features
+        .iter()
+        .find(|feature| feature.name.as_str() == "share.version")
+        .ok_or("share.version is not finalized")?;
+    assert_eq!(
+        (finalized.min_version_level, finalized.max_version_level),
+        (1, 1)
+    );
     Ok(())
 }
 
