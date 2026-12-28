@@ -144,24 +144,28 @@ partitions, with Kafka's defaults for the session timeout (45 s),
 heartbeat interval (5 s), and group size (200). Camus's spread is not
 always Kafka's exact placement; clients do not depend on it. A share
 consumer finds its coordinator with key type 0; key type 2 still answers
-`INVALID_REQUEST`, as Camus has no share coordinator. `ShareFetch`
-and `ShareAcknowledge` are built but not advertised: they are served only
-with `CAMUS_SHARE_FETCH_PREVIEW=1`. Acknowledgements, releases and lock
-expiries are logged, in the WAL shard for `wal` topics and in the metadata
-group for `r2` topics, and answered after that log's majority commit, so a
-restart or leader change keeps them, as in Kafka. As in Kafka, a lock
-expiry whose write fails still frees the record, so a failover just then
-can lose that delivery-count bump and allow one extra delivery. `DescribeShareGroupOffsets`, `AlterShareGroupOffsets` and
-`DeleteShareGroupOffsets` are served the same way, under the preview.
-Describe reads summaries that share-partition owners publish every 2
-seconds, so it can lag the live state by that much; Kafka's persisted start
-also lags by one write. Alter on a group that does not exist creates it, as
-in Kafka, and its emptiness is checked against the coordinator just before
-the write, not atomically with it. A share fetch for a group that has not
-joined with `ShareGroupHeartbeat` answers `LEADER_NOT_AVAILABLE`, which
-clients retry. Upgrading from a release before ADR 0026 step 3 discards
-preview share state. Without the preview, a share consumer joins and is described, but
-reads nothing.
+`INVALID_REQUEST`, as Camus has no share coordinator. `ShareFetch` and
+`ShareAcknowledge` (v1-2), and `DescribeShareGroupOffsets` (v0-1),
+`AlterShareGroupOffsets` (v0) and `DeleteShareGroupOffsets` (v0), are
+served, and `ApiVersions` finalizes `share.version` at level 1, not 2 as
+Kafka 4.4.0 does: Camus has no dead-letter queue. Acknowledgements,
+releases and lock expiries are logged, in the WAL shard for `wal` topics
+and in the metadata group for `r2` topics, and answered after that log's
+majority commit, so a restart or leader change keeps them, as in Kafka. As
+in Kafka, a lock expiry whose write fails still frees the record, so a
+failover just then can lose that delivery-count bump and allow one extra
+delivery. Describe reads summaries that share-partition owners publish
+every 2 seconds, so it can lag the live state by that much; Kafka's
+persisted start also lags by one write. Alter on a group that does not
+exist creates it, as in Kafka, and its emptiness is checked against the
+coordinator just before the write, not atomically with it. A share fetch
+for a group that has not joined with `ShareGroupHeartbeat` answers
+`LEADER_NOT_AVAILABLE`, which clients retry. Two caps Kafka does not have:
+a share session holds at most 10,000 partitions (more is refused with
+`INVALID_REQUEST`), and a broker holds at most 1,000 share-partitions,
+past which an idle group's is evicted or a new one answers
+`LEADER_NOT_AVAILABLE`. Upgrading from a release before ADR 0026 step 3
+discards share state logged by the earlier preview.
 Group configs (`DescribeConfigs`, `IncrementalAlterConfigs`, and
 `AlterConfigs` on a group resource) cover the share configs Camus honors:
 `share.auto.offset.reset`, `share.delivery.count.limit`,
@@ -431,6 +435,11 @@ acceptance test. `-` means not run.
 | ConsumerGroupHeartbeat | 68 | 3 | 0-1 | implemented | pass | pass | pass |
 | ShareGroupHeartbeat | 76 | 3 | 1 | implemented (ADR 0026 step 1) | pass | - | - |
 | ShareGroupDescribe | 77 | 3 | 1 | implemented (ADR 0026 step 1) | pass | - | - |
+| ShareFetch | 78 | 3 | 1-2 | implemented (ADR 0026 step 2) | pass | - | - |
+| ShareAcknowledge | 79 | 3 | 1-2 | implemented (ADR 0026 step 2) | pass | - | - |
+| DescribeShareGroupOffsets | 90 | 3 | 0-1 | implemented (ADR 0026 step 3) | pass | - | - |
+| AlterShareGroupOffsets | 91 | 3 | 0 | implemented (ADR 0026 step 3) | pass | - | - |
+| DeleteShareGroupOffsets | 92 | 3 | 0 | implemented (ADR 0026 step 3) | pass | - | - |
 | ConsumerGroupDescribe | 69 | 3 | 0-1 | implemented | pass | - | - |
 | GetTelemetrySubscriptions | 71 | | not planned | unimplemented | - | - | - |
 | PushTelemetry | 72 | | not planned | unimplemented | - | - | - |

@@ -18,7 +18,9 @@ use camus_protocol::batch::{self, BatchError};
 use camus_protocol::error::ResponseError;
 use camus_protocol::frame::{self, encode_response, encode_response_chunks};
 use camus_protocol::idempotence::{self, Class, ProducerSeq};
-use camus_protocol::messages::api_versions_response::{ApiVersion, ApiVersionsResponse};
+use camus_protocol::messages::api_versions_response::{
+    ApiVersion, ApiVersionsResponse, FinalizedFeatureKey, SupportedFeatureKey,
+};
 use camus_protocol::messages::create_topics_response::{
     CreatableTopicResult, CreateTopicsResponse,
 };
@@ -2752,16 +2754,7 @@ impl Kafka {
         if self.require_sasl && !session.authed && !allowed_before_auth {
             return Handled::Now(self.illegal_sasl(key, version, header.correlation_id));
         }
-        // ShareFetch and ShareAcknowledge are served, unadvertised, only as
-        // a preview until their state is logged (ADR 0026, step 2b).
-        let share_preview = share_fetch::preview()
-            && match key {
-                ApiKey::ShareFetch | ApiKey::ShareAcknowledge => (1..=2).contains(&version),
-                ApiKey::DescribeShareGroupOffsets => (0..=1).contains(&version),
-                ApiKey::AlterShareGroupOffsets | ApiKey::DeleteShareGroupOffsets => version == 0,
-                _ => false,
-            };
-        if !share_preview && !frame::is_implemented(key, version) {
+        if !frame::is_implemented(key, version) {
             return Handled::Now(unsupported(key, version, header.correlation_id));
         }
         let caller = Caller {
@@ -2914,7 +2907,18 @@ impl Kafka {
                 version
             })
             .collect();
-        response.finalized_features_epoch = -1;
+        // share.version 1: share groups, without the dead-letter queue that
+        // level 2 means in Kafka 4.4.0 (ADR 0026). No other feature is
+        // reported. The epoch only has to be stable and non-negative.
+        response.supported_features = vec![SupportedFeatureKey::default()
+            .with_name(StrBytes::from_static_str("share.version"))
+            .with_min_version(0)
+            .with_max_version(1)];
+        response.finalized_features = vec![FinalizedFeatureKey::default()
+            .with_name(StrBytes::from_static_str("share.version"))
+            .with_min_version_level(1)
+            .with_max_version_level(1)];
+        response.finalized_features_epoch = 0;
         frame_of(header.request_api_version, header.correlation_id, &response)
     }
 

@@ -2107,3 +2107,163 @@ fn share_consumers_join_and_show_in_kafka_share_groups() -> Res {
         Ok(describe("--state").contains("Empty"))
     })
 }
+
+/// Run `count` console share consumers of `group` on `topic` at once, each
+/// stopping after 10 idle seconds, and return every record they printed.
+fn share_consumers(
+    bootstrap: &str,
+    topic: &str,
+    group: &str,
+    count: usize,
+) -> Res<(Vec<String>, String)> {
+    let children = (0..count)
+        .map(|_| {
+            Command::new(dist().join("bin").join("kafka-console-share-consumer.sh"))
+                .args([
+                    "--bootstrap-server",
+                    bootstrap,
+                    "--topic",
+                    topic,
+                    "--group",
+                    group,
+                    "--timeout-ms",
+                    "10000",
+                ])
+                .env("JAVA_HOME", java_home())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut printed = Vec::new();
+    let mut errors = String::new();
+    for child in children {
+        let output = child.wait_with_output()?;
+        printed.extend(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("job-"))
+                .map(str::to_string),
+        );
+        errors.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    Ok((printed, errors))
+}
+
+/// Kafka 4.4.0's own share tools against Camus (ADR 0026): three console
+/// share consumers read every record exactly once between them, and
+/// `kafka-share-groups.sh` describes, resets and deletes the group's
+/// offsets.
+#[test]
+fn share_tools_consume_once_and_manage_offsets() -> Res {
+    if !enabled() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (_node, bootstrap) = broker(dir.path());
+    let b = bootstrap.as_str();
+    tool(
+        "kafka-topics.sh",
+        &[
+            "--bootstrap-server",
+            b,
+            "--create",
+            "--topic",
+            "jobs",
+            "--partitions",
+            "1",
+        ],
+        None,
+        false,
+    );
+    let produced: Vec<String> = (0..30).map(|index| format!("job-{index}")).collect();
+    tool(
+        "kafka-console-producer.sh",
+        &["--bootstrap-server", b, "--topic", "jobs"],
+        Some(&format!("{}\n", produced.join("\n"))),
+        false,
+    );
+    tool(
+        "kafka-configs.sh",
+        &[
+            "--bootstrap-server",
+            b,
+            "--entity-type",
+            "groups",
+            "--entity-name",
+            "workers",
+            "--alter",
+            "--add-config",
+            "share.auto.offset.reset=earliest",
+        ],
+        None,
+        false,
+    );
+
+    let (mut read, errors) = share_consumers(b, "jobs", "workers", 3)?;
+    read.sort();
+    let mut want = produced.clone();
+    want.sort();
+    assert_eq!(
+        read, want,
+        "every record exactly once across the consumers:\n{errors}"
+    );
+
+    let described = tool(
+        "kafka-share-groups.sh",
+        &[
+            "--bootstrap-server",
+            b,
+            "--describe",
+            "--group",
+            "workers",
+            "--offsets",
+        ],
+        None,
+        false,
+    );
+    assert!(described.contains("jobs"), "{described}");
+
+    let reset = tool(
+        "kafka-share-groups.sh",
+        &[
+            "--bootstrap-server",
+            b,
+            "--reset-offsets",
+            "--to-earliest",
+            "--execute",
+            "--group",
+            "workers",
+            "--topic",
+            "jobs",
+        ],
+        None,
+        false,
+    );
+    assert!(!reset.contains("Error"), "{reset}");
+    let (mut again, errors) = share_consumers(b, "jobs", "workers", 1)?;
+    again.sort();
+    assert_eq!(
+        again, want,
+        "after a reset to earliest, everything again:\n{errors}"
+    );
+
+    let deleted = tool(
+        "kafka-share-groups.sh",
+        &[
+            "--bootstrap-server",
+            b,
+            "--delete-offsets",
+            "--group",
+            "workers",
+            "--topic",
+            "jobs",
+        ],
+        None,
+        false,
+    );
+    assert!(!deleted.contains("Error"), "{deleted}");
+    Ok(())
+}
