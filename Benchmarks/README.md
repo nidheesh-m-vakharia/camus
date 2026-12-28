@@ -3,6 +3,74 @@
 The newest results are first. The 2026-11-05 baseline is kept below,
 unchanged. `raw/` has the benchmark output for both.
 
+## 2026-12-28, share groups against Kafka 4.4.0, Apple M4 Pro
+
+One Camus broker and one Apache Kafka 4.4.0 broker (KRaft, combined mode,
+defaults) on the same laptop: Apple M4 Pro, 12 cores, 24 GiB, internal SSD,
+APFS, macOS 26.6, OpenJDK 25.0.2. Release build of commit `7d08db3` plus the
+benchmark. Only the topics were written to each broker; no object store was
+involved. The `wal` topics were on a one-voter WAL shard. Output in
+`raw/2026-12-28-share-groups-m4-pro.md`.
+
+`ecosystem::share_consumers_against_apache_kafka` drives both brokers with
+Kafka's own `kafka-share-consumer-perf-test.sh`:
+
+- 1,000,000 records of 100 bytes per topic;
+- a new share group for each run, reading from the earliest offset;
+- implicit acknowledgement;
+- three runs per row, with the median reported.
+
+The tool's own records/s counts the share-group join, so the benchmark
+splits each run in two:
+
+- **First records** is the seconds from the tool's start until records
+  arrive.
+- **Steady** is the rate after that.
+
+| Broker | Partitions | Consumers | First records s | Steady records/s | Steady range | fsyncs per 10k records |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Camus | 1 | 1 | 0.6 | 124,956 | 124,124-130,878 | 16.9 |
+| Camus | 1 | 8 | 0.7 | 135,390 | 134,755-137,031 | 16.9 |
+| Camus | 1 | 64 | 0.6 | 136,381 | 117,274-145,772 | 16.9 |
+| Camus | 16 | 1 | 0.6 | 132,380 | 132,043-133,470 | 17.1 |
+| Camus | 16 | 8 | 0.7 | 133,722 | 132,317-133,862 | 17.0 |
+| Camus | 16 | 64 | 0.6 | 146,004 | 100,945-149,544 | 17.0 |
+| Kafka 4.4.0 | 1 | 1 | 5.3 | 621,890 | 419,639-695,410 | - |
+| Kafka 4.4.0 | 1 | 8 | 5.3 | 1,175,086 | 192,419-1,259,443 | - |
+| Kafka 4.4.0 | 1 | 64 | 5.2 | 682,128 | 349,284-938,966 | - |
+| Kafka 4.4.0 | 16 | 1 | 5.3 | 187,512 | 131,147-561,797 | - |
+| Kafka 4.4.0 | 16 | 8 | 5.4 | 1,293,656 | 1,189,059-1,319,259 | - |
+| Kafka 4.4.0 | 16 | 64 | 5.2 | 1,011,121 | 903,341-1,501,498 | - |
+
+**Join.** A Camus share group hands out records 0.6-0.7 s after the tool
+starts. Kafka takes 5.2-5.4 s, because it assigns partitions on a later
+share-group heartbeat.
+
+**Steady rate.** Kafka's median is 1.4-9.7 times Camus's, and its runs
+vary more. The two brokers make different durability promises:
+
+- Camus logs every acquisition and acknowledgement to the WAL and fsyncs
+  before it answers (ADR 0026).
+- Single-node Kafka writes its share-state topic to the page cache and
+  doesn't fsync it.
+
+**Camus's limit is one fsync after another.**
+
+- On macOS, Rust's `sync_all` is `F_FULLFSYNC`. On this machine that is
+  3.92 ms at p50, measured outside Camus, or at most 255 a second in
+  series.
+- Camus ran about 230 fsyncs a second in every row (for example, 136,381
+  records/s × 16.9 fsyncs per 10k records).
+- The rate stayed flat from 1 to 64 consumers and from 1 to 16 partitions.
+  Fsyncs per 10k records stayed at about 17, or about 590 records per
+  fsync.
+
+So more concurrent share fetches didn't make one fsync carry more updates.
+That batching is the follow-up.
+
+On Linux the same fsync took 0.17 ms on the `i4i.2xlarge` run below.
+Linux share numbers haven't been measured.
+
 ## 2026-11-16, AWS, 3 × `i4i.2xlarge` (#228)
 
 Three brokers on `i4i.2xlarge` in `us-east-1a`: Intel Xeon Platinum 8375C

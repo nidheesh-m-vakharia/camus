@@ -974,5 +974,15 @@ Step 4: advertised, 2026-12-28.
 
   librdkafka has no RENEW yet, so that path is covered only by the Java
   client and the raw-protocol tests.
-- **Not yet:** the benchmark against Kafka 4.4.0.
+- **Benchmark against Kafka 4.4.0.** `it
+  ecosystem::share_consumers_against_apache_kafka` runs Kafka's
+  `kafka-share-consumer-perf-test.sh` against one broker of each, on an
+  M4 Pro laptop (Benchmarks/README.md, 2026-12-28).
+  - Camus gives a share group its first records in 0.6-0.7 s; Kafka takes
+    5.2-5.4 s.
+  - Camus's steady rate is 125-146k records/s; Kafka's is 188k-1.29M.
+    Kafka doesn't fsync share state on a single node.
+  - Camus is bound by back-to-back `F_FULLFSYNC` (3.92 ms here), at about
+    590 records per fsync whatever the consumer count.
+  - Growing that batch under concurrent share fetches is the follow-up.
 

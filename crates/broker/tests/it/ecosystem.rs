@@ -676,7 +676,9 @@ fn apache_kafka(dir: &Path) -> Res<(Background, String)> {
              log.dirs={}\n\
              offsets.topic.replication.factor=1\n\
              transaction.state.log.replication.factor=1\n\
-             transaction.state.log.min.isr=1\n",
+             transaction.state.log.min.isr=1\n\
+             share.coordinator.state.topic.replication.factor=1\n\
+             share.coordinator.state.topic.min.isr=1\n",
             dir.join("apache-data").display()
         ),
     )?;
@@ -2299,5 +2301,232 @@ fn share_tools_case(durability: &str) -> Res {
         false,
     );
     assert!(!deleted.contains("Error"), "{deleted}");
+    Ok(())
+}
+
+/// Milliseconds since midnight from the perf tool's
+/// `2026-12-27 23:40:11:037`.
+fn perf_millis(stamp: &str) -> Res<u64> {
+    let time = stamp.trim().rsplit(' ').next().ok_or("no time")?;
+    let parts: Vec<u64> = time.split(':').map(str::parse).collect::<Result<_, _>>()?;
+    match parts.as_slice() {
+        [hours, minutes, seconds, millis] => {
+            Ok(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis)
+        }
+        _ => Err(format!("bad perf time {stamp}").into()),
+    }
+}
+
+/// One `kafka-share-consumer-perf-test.sh --show-detailed-stats` run, split
+/// into the wait for the first records (seconds after the tool started)
+/// and the steady rate after it (records per second). Interval rows carry
+/// each consumer's running count; the last row is the whole run.
+fn share_perf_phases(output: &str) -> Res<(f64, f64)> {
+    let rows: Vec<Vec<&str>> = output
+        .lines()
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_digit()) && line.contains(','))
+        .map(|line| line.split(',').map(str::trim).collect())
+        .collect();
+    let (total, intervals) = rows.split_last().ok_or("no perf rows")?;
+    let (started, ended) = (perf_millis(total[0])?, perf_millis(total[1])?);
+    let records: f64 = total.get(5).ok_or("short total row")?.parse()?;
+    // When the first records were in hand, and how many each consumer had
+    // by then.
+    let mut first = u64::MAX;
+    for row in intervals {
+        if row.get(5).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) > 0 {
+            first = first.min(perf_millis(row[1])?);
+        }
+    }
+    if first == u64::MAX || ended <= first {
+        return Ok(((ended.saturating_sub(started)) as f64 / 1000.0, 0.0));
+    }
+    let mut early = std::collections::HashMap::new();
+    for row in intervals {
+        let consumer = row
+            .get(6)
+            .and_then(|tail| tail.rsplit(' ').next())
+            .unwrap_or("");
+        if perf_millis(row[1])? <= first {
+            let count: f64 = row.get(5).ok_or("short row")?.parse()?;
+            early.insert(consumer.to_string(), count);
+        }
+    }
+    let before: f64 = early.values().sum();
+    Ok((
+        (first - started) as f64 / 1000.0,
+        (records - before) / ((ended - first) as f64 / 1000.0),
+    ))
+}
+
+/// Share consumption on Camus and on Apache Kafka 4.4.0, each a single
+/// broker on this machine, measured with Kafka's own
+/// `kafka-share-consumer-perf-test.sh` (ADR 0026). Each run is a fresh
+/// share group reading every record from the start, acknowledging as it
+/// goes; three runs per row, medians reported. "First records" is the join:
+/// seconds from the tool's start until records arrive. "Steady" is the rate
+/// after that. Camus logs share state with an fsync before it answers;
+/// single-node Kafka writes its share-state topic to the page cache.
+/// The raw tool output is printed as `RAW` lines. `CAMUS_BENCH_RECORDS`
+/// (1,000,000) and
+/// `CAMUS_BENCH_SHARE_CONSUMERS` (`1,8,64`) set the load.
+///
+/// `CAMUS_ECOSYSTEM=1 cargo test --release -p camus-broker --test it
+/// ecosystem::share_consumers_against_apache_kafka -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn share_consumers_against_apache_kafka() -> Res {
+    if !enabled() {
+        return Ok(());
+    }
+    let records: u64 = std::env::var("CAMUS_BENCH_RECORDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1_000_000);
+    let consumers: Vec<u32> = std::env::var("CAMUS_BENCH_SHARE_CONSUMERS")
+        .unwrap_or_else(|_| "1,8,64".into())
+        .split(',')
+        .filter_map(|value| value.trim().parse().ok())
+        .collect();
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join("camus"))?;
+    std::fs::create_dir_all(dir.path().join("kafka"))?;
+    let camus = single(&dir.path().join("camus"), Opts::default());
+    let camus_bootstrap = kafka_addr(&camus);
+    let (_apache, kafka_bootstrap) = apache_kafka(&dir.path().join("kafka"))?;
+    let records_text = records.to_string();
+    let mut rows = Vec::new();
+    for (broker, bootstrap, http) in [
+        ("Camus", camus_bootstrap.as_str(), Some(camus.http.as_str())),
+        ("Kafka 4.4.0", kafka_bootstrap.as_str(), None),
+    ] {
+        for partitions in [1u32, 16] {
+            let topic = format!("bench{partitions}");
+            let count = partitions.to_string();
+            tool(
+                "kafka-topics.sh",
+                &[
+                    "--bootstrap-server",
+                    bootstrap,
+                    "--create",
+                    "--topic",
+                    &topic,
+                    "--partitions",
+                    &count,
+                ],
+                None,
+                false,
+            );
+            let servers = format!("bootstrap.servers={bootstrap}");
+            tool(
+                "kafka-producer-perf-test.sh",
+                &[
+                    "--topic",
+                    &topic,
+                    "--num-records",
+                    &records_text,
+                    "--record-size",
+                    "100",
+                    "--throughput",
+                    "-1",
+                    "--producer-props",
+                    &servers,
+                    "acks=all",
+                ],
+                None,
+                false,
+            );
+            for threads in &consumers {
+                let mut joins = Vec::new();
+                let mut steady = Vec::new();
+                let mut fsyncs_per_10k = Vec::new();
+                for run in 0..3 {
+                    let group = format!("bench-{partitions}-{threads}-{run}");
+                    tool(
+                        "kafka-configs.sh",
+                        &[
+                            "--bootstrap-server",
+                            bootstrap,
+                            "--entity-type",
+                            "groups",
+                            "--entity-name",
+                            &group,
+                            "--alter",
+                            "--add-config",
+                            "share.auto.offset.reset=earliest",
+                        ],
+                        None,
+                        false,
+                    );
+                    let fsyncs = |http: Option<&str>| {
+                        http.and_then(support::admin)
+                            .and_then(|json| json["wal_log_fsyncs"].as_u64())
+                    };
+                    let before = fsyncs(http);
+                    let threads_text = threads.to_string();
+                    let output = tool(
+                        "kafka-share-consumer-perf-test.sh",
+                        &[
+                            "--bootstrap-server",
+                            bootstrap,
+                            "--topic",
+                            &topic,
+                            "--group",
+                            &group,
+                            "--num-records",
+                            &records_text,
+                            "--threads",
+                            &threads_text,
+                            "--timeout",
+                            "300000",
+                            "--show-detailed-stats",
+                            "--reporting-interval",
+                            "500",
+                        ],
+                        None,
+                        false,
+                    );
+                    println!("RAW {broker} partitions={partitions} consumers={threads} run={run}");
+                    for line in output.lines().filter(|line| {
+                        line.starts_with(|c: char| c.is_ascii_digit())
+                            || line.starts_with("start.time")
+                    }) {
+                        println!("RAW {line}");
+                    }
+                    let (join, rate) = share_perf_phases(&output)?;
+                    joins.push(join);
+                    steady.push(rate);
+                    if let (Some(before), Some(after)) = (before, fsyncs(http)) {
+                        fsyncs_per_10k.push((after - before) as f64 * 10_000.0 / records as f64);
+                    }
+                }
+                let median = |values: &mut Vec<f64>| {
+                    values.sort_by(f64::total_cmp);
+                    values[values.len() / 2]
+                };
+                let fsyncs = if fsyncs_per_10k.is_empty() {
+                    "-".to_string()
+                } else {
+                    format!("{:.1}", median(&mut fsyncs_per_10k))
+                };
+                let join = median(&mut joins);
+                let rate = median(&mut steady);
+                let row = format!(
+                    "| {broker} | {partitions} | {threads} | {join:.1} | {rate:.0} | {:.0}-{:.0} | {fsyncs} |",
+                    steady[0],
+                    steady[steady.len() - 1],
+                );
+                eprintln!("{row}");
+                rows.push(row);
+            }
+        }
+    }
+    println!(
+        "| Broker | Partitions | Consumers | First records (s) | Steady records/s | Steady range | Camus fsyncs per 10k records |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
+    for row in rows {
+        println!("{row}");
+    }
     Ok(())
 }
