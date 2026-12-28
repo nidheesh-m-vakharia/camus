@@ -957,8 +957,13 @@ Step 4: advertised, 2026-12-28.
   4. `--reset-offsets --to-earliest --execute` resets it, after which a
      fresh consumer reads all 30 again.
   5. `--delete-offsets` succeeds.
+- The same acceptance passes on an `r2` topic
+  (`ecosystem::share_tools_on_an_r2_topic`, with `CAMUS_MINIO=1`). The topic
+  takes its mode from the broker default (`CAMUS_DEFAULT_DURABILITY`),
+  because Kafka's tool refuses `durability.mode`.
+- After the consumers exit, the CLI's reset waits until the group is empty:
+  their leave heartbeats land a few seconds later.
 - **Not yet:**
-  - the acceptance run on an `r2` topic;
   - librdkafka's preview share consumer;
   - the benchmark against Kafka 4.4.0.
 
