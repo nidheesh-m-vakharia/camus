@@ -5,7 +5,7 @@ amendments their files note. 0014, 0015, 0016, and 0017 are accepted. 0016
 sends votes, empty heartbeats, and shard announcements over QUIC when
 `CAMUS_QUIC` is `on`; it is off by default. 0018, 0019, 0020, and 0021 are
 accepted. 0018 is built through phase 2; its phase 3 is accepted and being built. 0022, 0024,
-0025, and 0026 are proposed.
+and 0025 are proposed; 0026 is accepted and built.
 
 | ADR | Title |
 | --- | --- |
@@ -33,6 +33,6 @@ accepted. 0018 is built through phase 2; its phase 3 is accepted and being built
 | [0022](0022-derived-views.md) | Derived views over the log: tables, graph, vectors (proposed) |
 | [0024](0024-moving-shard-voters.md) | Adding and removing brokers by moving shard voters (proposed) |
 | [0025](0025-client-quotas.md) | Per-principal usage first, then Kafka client quotas (proposed) |
-| [0026](0026-share-groups.md) | Share groups (KIP-932), keeping state in the WAL shard (proposed) |
+| [0026](0026-share-groups.md) | Share groups (KIP-932), keeping state in the WAL shard |
 
 Read [../PLAN.md](../PLAN.md) for the summary.
