@@ -123,6 +123,14 @@ Histogram buckets are 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500 ms, and
 | `camus_wal_stamping_shards` | gauge | WAL shards stamping entries: `clock.stamps` is on and every member has recorded that it reads stamps (ADR 0018, phase 3). 0 while an older broker is a member. |
 | `camus_share_logging_shards` | gauge | WAL shards this broker holds that log share updates: every member has recorded that it reads `ShareUpdate` entries (ADR 0026, step 2b). 0 while an older broker is a member, and share state then stays in memory. |
 | `camus_share_metadata_logging` | gauge | 1 while every metadata member has recorded that it applies the metadata `ShareUpdate` command, so `r2` topics' share state is logged (ADR 0026, step 2b). 0 until then, and `r2` share-partitions are refused. |
+| `camus_share_fetch_requests_total`, `camus_share_fetch_requests_failed_total` | counter | `ShareFetch` requests, and those answered with a top-level error (Kafka's `TotalShareFetchRequestsPerSec` and `FailedShareFetchRequestsPerSec`, all topics). |
+| `camus_share_acknowledge_requests_total`, `camus_share_acknowledge_requests_failed_total` | counter | `ShareAcknowledge` requests, and those with a top-level error (Kafka's `TotalShareAcknowledgementRequestsPerSec` and `FailedShareAcknowledgementRequestsPerSec`). |
+| `camus_share_record_acknowledgements_total{type}` | counter | Records acknowledged once their update is logged, by `type` (`accept`, `release`, `reject`, `renew`); GAP acks are left out, as in Kafka's `RecordAcknowledgementsPerSec`. 4 series. |
+| `camus_share_acquired_records_total` | counter | Records acquired by share fetches. |
+| `camus_share_lock_timeouts_total` | counter | Records whose acquisition lock ran out (Kafka's `AcquisitionLockTimeoutPerSec`). |
+| `camus_share_partitions_refused_total` | counter | New share-partitions refused at the broker's cap of 1,000 (`LEADER_NOT_AVAILABLE`). |
+| `camus_share_partitions` | gauge | Share-partitions held on this broker, at most 1,000. |
+| `camus_share_sessions` | gauge | Open share sessions on this broker, at most 2,000. |
 | `camus_stamped_objects` | gauge | 1 while every metadata member reads stamped objects, so uploads write footer version 2 and extent stamps (ADR 0018, phase 3). |
 | `camus_frontier_reports_total` | counter | Stamp frontiers this broker wrote to metadata: one per second for each WAL shard it leads, and one for the `r2` buffer while it leads metadata, once stamped objects are on (ADR 0018, phase 3). Flat while a source has an unstamped batch or no clock reading. |
 | `camus_mirror_applied_watermark_us{alias}` | gauge | On the metadata leader, per link: the lowest applied watermark of its mirror topics, in Unix microseconds. Every batch the source stamped below it is copied. A link is absent until each of its mirrors has caught up with a source snapshot that carries a watermark (ADR 0018, phase 3). |

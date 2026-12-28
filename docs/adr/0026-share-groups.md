@@ -762,3 +762,47 @@ Step 2b, part 2: share state for `r2` topics, 2026-12-27.
     is pinned;
   - `it share_fetch::r2_acknowledgements_survive_a_restart` (MinIO).
 
+Step 2c: throttling, `read_committed`, metrics, 2026-12-27.
+
+- **Throttling near the delivery limit**, as Kafka 4.4.0 does (port doc
+  3.9). The threshold is `T = max(2, ceil(limit / 2))`.
+  - Redelivering an available run whose delivery count is at or past `T`
+    takes it alone. It takes `max(1, size >> (count − T + 1))` records, so
+    with a limit of 6 a rejected 500-record batch goes 500, 500, 500, 250,
+    125.
+  - A record whose next delivery is its last (`limit > 2`) goes alone.
+  - Either ends that acquisition, new records included. A throttled run
+    behind records already taken waits for the next fetch.
+  - One deviation: Kafka halves its cached batch, while Camus halves the log
+    batch holding the run, since it keeps no cached batches.
+- **`read_committed`.** Camus's read puts an abort marker at an aborted
+  batch's last offset and leaves a hole before it.
+  - For a `read_committed` group, the share fetch archives that hole in
+    memory only, never logged, as in Kafka. It leaves those offsets out of
+    `acquired_records`, and keeps the marker offset for a gap ack.
+  - A hole that also spans compacted offsets holds no records there, so
+    archiving it loses nothing.
+  - A rebuilt share-partition finds the offsets available, and the next
+    `read_committed` fetch archives them again, as in Kafka.
+- **Metrics** (`docs/metrics.md`):
+  - request counters for `ShareFetch` and `ShareAcknowledge`, with
+    failures;
+  - acknowledged records by type, with GAP left out as in Kafka;
+  - acquired records and lock timeouts;
+  - refusals at the share-partition cap;
+  - gauges for share-partitions and sessions.
+
+  All are fixed series.
+- **Tests:**
+  - `camus-share`:
+    - Kafka's exact throttle sequence;
+    - a throttled run waits behind records already taken;
+    - a limit of 2 never throttles;
+    - the threshold values;
+    - aborted offsets are archived and left out, and the start passes them.
+  - `it share_fetch::`:
+    - a `read_committed` group never gets aborted records, with a
+      transactional producer that commits, aborts three records, and
+      commits;
+    - the metrics count acknowledgements and records.
+

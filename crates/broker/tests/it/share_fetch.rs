@@ -810,3 +810,29 @@ fn a_read_committed_group_never_gets_aborted_records() -> TestResult {
     assert_eq!(ack_result(&settled), Some(0));
     Ok(())
 }
+
+/// The share metrics count what happened: acknowledgements by type,
+/// acquired records, and requests.
+#[test]
+fn share_metrics_count_acknowledgements_and_records() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = logged_single(dir.path())?;
+    let addr = kafka_addr(&node);
+    let topic = topic_id(&addr)?;
+    settle_three(&addr, topic)?;
+    let body = reqwest::blocking::get(format!("http://{}/metrics", node.http))?.text()?;
+    let value = |series: &str| -> Option<u64> {
+        body.lines()
+            .find_map(|line| line.strip_prefix(series))
+            .and_then(|rest| rest.trim().parse().ok())
+    };
+    for kind in ["accept", "release", "reject"] {
+        let series = format!("camus_share_record_acknowledgements_total{{type=\"{kind}\"}} ");
+        assert_eq!(value(&series), Some(1), "{kind}");
+    }
+    assert!(value("camus_share_acquired_records_total ").is_some_and(|n| n >= 3));
+    assert!(value("camus_share_fetch_requests_total ").is_some_and(|n| n >= 2));
+    assert!(value("camus_share_acknowledge_requests_total ").is_some_and(|n| n >= 1));
+    assert_eq!(value("camus_share_partitions "), Some(1));
+    Ok(())
+}

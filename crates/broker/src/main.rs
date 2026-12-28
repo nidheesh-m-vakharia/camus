@@ -449,6 +449,39 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
          # HELP camus_share_metadata_logging 1 while every metadata member applies share updates, so r2 topics' share state is logged (ADR 0026, step 2b).\n\
          # TYPE camus_share_metadata_logging gauge\n\
          camus_share_metadata_logging {}\n\
+         # HELP camus_share_fetch_requests_total ShareFetch requests (Kafka's TotalShareFetchRequestsPerSec).\n\
+         # TYPE camus_share_fetch_requests_total counter\n\
+         camus_share_fetch_requests_total {}\n\
+         # HELP camus_share_fetch_requests_failed_total ShareFetch requests answered with a top-level error.\n\
+         # TYPE camus_share_fetch_requests_failed_total counter\n\
+         camus_share_fetch_requests_failed_total {}\n\
+         # HELP camus_share_acknowledge_requests_total ShareAcknowledge requests (Kafka's TotalShareAcknowledgementRequestsPerSec).\n\
+         # TYPE camus_share_acknowledge_requests_total counter\n\
+         camus_share_acknowledge_requests_total {}\n\
+         # HELP camus_share_acknowledge_requests_failed_total ShareAcknowledge requests answered with a top-level error.\n\
+         # TYPE camus_share_acknowledge_requests_failed_total counter\n\
+         camus_share_acknowledge_requests_failed_total {}\n\
+         # HELP camus_share_record_acknowledgements_total Records acknowledged, by type, once logged (Kafka's RecordAcknowledgementsPerSec; GAP left out).\n\
+         # TYPE camus_share_record_acknowledgements_total counter\n\
+         camus_share_record_acknowledgements_total{{type=\"accept\"}} {}\n\
+         camus_share_record_acknowledgements_total{{type=\"release\"}} {}\n\
+         camus_share_record_acknowledgements_total{{type=\"reject\"}} {}\n\
+         camus_share_record_acknowledgements_total{{type=\"renew\"}} {}\n\
+         # HELP camus_share_acquired_records_total Records acquired by share fetches.\n\
+         # TYPE camus_share_acquired_records_total counter\n\
+         camus_share_acquired_records_total {}\n\
+         # HELP camus_share_lock_timeouts_total Records whose acquisition lock ran out (Kafka's AcquisitionLockTimeoutPerSec).\n\
+         # TYPE camus_share_lock_timeouts_total counter\n\
+         camus_share_lock_timeouts_total {}\n\
+         # HELP camus_share_partitions_refused_total New share-partitions refused at the per-broker cap of 1,000.\n\
+         # TYPE camus_share_partitions_refused_total counter\n\
+         camus_share_partitions_refused_total {}\n\
+         # HELP camus_share_partitions Share-partitions held on this broker.\n\
+         # TYPE camus_share_partitions gauge\n\
+         camus_share_partitions {}\n\
+         # HELP camus_share_sessions Open share sessions on this broker.\n\
+         # TYPE camus_share_sessions gauge\n\
+         camus_share_sessions {}\n\
          # HELP camus_stamped_objects 1 while every broker reads stamped objects, so uploads write footer v2 and extent stamps.\n\
          # TYPE camus_stamped_objects gauge\n\
          camus_stamped_objects {}\n\
@@ -522,6 +555,19 @@ async fn prometheus(State(admin): State<Arc<Admin>>) -> String {
         STAMPING_SHARDS.load(Relaxed),
         SHARE_LOGGING_SHARDS.load(Relaxed),
         u64::from(kafka::SHARE_META_LOG.load(Relaxed)),
+        kafka::share_metrics::FETCH_REQUESTS.load(Relaxed),
+        kafka::share_metrics::FETCH_FAILED.load(Relaxed),
+        kafka::share_metrics::ACK_REQUESTS.load(Relaxed),
+        kafka::share_metrics::ACK_FAILED.load(Relaxed),
+        kafka::share_metrics::ACKS[0].load(Relaxed),
+        kafka::share_metrics::ACKS[1].load(Relaxed),
+        kafka::share_metrics::ACKS[2].load(Relaxed),
+        kafka::share_metrics::ACKS[3].load(Relaxed),
+        kafka::share_metrics::ACQUIRED.load(Relaxed),
+        kafka::share_metrics::LOCK_TIMEOUTS.load(Relaxed),
+        kafka::share_metrics::PARTITIONS_REFUSED.load(Relaxed),
+        kafka::share_metrics::PARTITIONS.load(Relaxed),
+        kafka::share_metrics::SESSIONS.load(Relaxed),
         u64::from(kafka::STAMPED_OBJECTS.load(Relaxed)),
         camus_wal::STAMPED_BATCHES.load(Relaxed),
         camus_wal::UNSTAMPED_BATCHES.load(Relaxed),

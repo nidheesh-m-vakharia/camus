@@ -239,6 +239,49 @@ impl Entry {
     }
 }
 
+/// Share metrics (ADR 0026, step 2c): fixed counters and gauges, the
+/// Prometheus form of Kafka's share meters. `docs/metrics.md` lists them.
+pub mod metrics {
+    use std::sync::atomic::AtomicU64;
+
+    pub static FETCH_REQUESTS: AtomicU64 = AtomicU64::new(0);
+    pub static FETCH_FAILED: AtomicU64 = AtomicU64::new(0);
+    pub static ACK_REQUESTS: AtomicU64 = AtomicU64::new(0);
+    pub static ACK_FAILED: AtomicU64 = AtomicU64::new(0);
+    /// Acknowledged records by type: accept, release, reject, renew. GAP
+    /// is left out, as in Kafka.
+    pub static ACKS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    pub static ACQUIRED: AtomicU64 = AtomicU64::new(0);
+    pub static LOCK_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+    pub static PARTITIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
+    pub static PARTITIONS: AtomicU64 = AtomicU64::new(0);
+    pub static SESSIONS: AtomicU64 = AtomicU64::new(0);
+}
+
+/// Count acknowledged records by type, once their acks took effect.
+fn count_acks(acks: &[AckBatch]) {
+    for ack in acks {
+        let span = u64::try_from(ack.last - ack.first + 1).unwrap_or(0);
+        match ack.types.as_slice() {
+            [ty] => count_ack(*ty, span),
+            types => {
+                for ty in types {
+                    count_ack(*ty, 1);
+                }
+            }
+        }
+    }
+}
+
+fn count_ack(ty: i8, records: u64) {
+    if let Some(counter) = usize::try_from(ty - 1)
+        .ok()
+        .and_then(|index| metrics::ACKS.get(index))
+    {
+        counter.fetch_add(records, Ordering::Relaxed);
+    }
+}
+
 /// Whether every metadata member applies `ShareUpdate`, as the capability
 /// gate last found: until then `r2` share-partitions are refused.
 pub static SHARE_META_LOG: AtomicBool = AtomicBool::new(false);
@@ -308,6 +351,13 @@ impl ShareState {
     fn drop_key(&self, key: &Key) {
         if let Ok(mut partitions) = self.partitions.lock() {
             partitions.remove(key);
+            metrics::PARTITIONS.store(partitions.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn count_sessions(&self) {
+        if let Ok(sessions) = self.sessions.lock() {
+            metrics::SESSIONS.store(sessions.len() as u64, Ordering::Relaxed);
         }
     }
 
@@ -352,6 +402,7 @@ impl ShareState {
                 });
             if let Some(evict) = evict {
                 partitions.remove(&evict);
+                metrics::PARTITIONS.store(partitions.len() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -588,10 +639,12 @@ impl Kafka {
             .lock()
             .map_err(|_| LEADER_NOT_AVAILABLE)?;
         if partitions.len() >= MAX_SHARE_PARTITIONS && !partitions.contains_key(&key) {
+            metrics::PARTITIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err(LEADER_NOT_AVAILABLE);
         }
         let created: Shared = Arc::new(Entry::new(state, epoch, term));
         partitions.insert(key, Arc::clone(&created));
+        metrics::PARTITIONS.store(partitions.len() as u64, Ordering::Relaxed);
         Ok(created)
     }
 
@@ -848,6 +901,13 @@ impl Kafka {
         settings: &GroupShare,
     ) {
         if let Some(expired) = state.expire(&settings.limits, Instant::now()) {
+            let records: i64 = expired
+                .changes
+                .iter()
+                .map(|change| change.last - change.first + 1)
+                .sum();
+            metrics::LOCK_TIMEOUTS
+                .fetch_add(u64::try_from(records).unwrap_or(0), Ordering::Relaxed);
             // As in Kafka, an expiry whose write fails still stands here. If
             // the failure marks the share-partition, it is rebuilt from the
             // log, without the expiry.
@@ -913,6 +973,7 @@ impl Kafka {
         if let Some(seq) = seq {
             shared.committed(seq).await.map_err(|code| (code, None))?;
         }
+        count_acks(acks);
         Ok(())
     }
 
@@ -1074,6 +1135,7 @@ impl Kafka {
                     .with_delivery_count(i16::try_from(range.delivery_count).unwrap_or(i16::MAX))
             })
             .collect();
+        metrics::ACQUIRED.fetch_add(count as u64, Ordering::Relaxed);
         Some(Fetched {
             row,
             records: count,
@@ -1124,6 +1186,7 @@ impl Kafka {
             .and_then(|mut sessions| sessions.disconnect(connection));
         if let Some((key, partitions, _)) = ended {
             self.share_release(&key, partitions).await;
+            self.share.count_sessions();
         }
     }
 
@@ -1138,7 +1201,9 @@ impl Kafka {
         let Ok(request) = ShareFetchRequest::decode(buf, version) else {
             return Reply::Close;
         };
+        metrics::FETCH_REQUESTS.fetch_add(1, Ordering::Relaxed);
         let refuse = |code: i16| {
+            metrics::FETCH_FAILED.fetch_add(1, Ordering::Relaxed);
             let mut response = ShareFetchResponse::default();
             response.error_code = code;
             frame_of(version, header.correlation_id, &response)
@@ -1464,6 +1529,7 @@ impl Kafka {
                 self.share_release(&key, partitions).await;
             }
         }
+        self.share.count_sessions();
         let shared: Vec<Bytes> = response
             .responses
             .iter()
@@ -1484,7 +1550,9 @@ impl Kafka {
         let Ok(request) = ShareAcknowledgeRequest::decode(buf, version) else {
             return Reply::Close;
         };
+        metrics::ACK_REQUESTS.fetch_add(1, Ordering::Relaxed);
         let refuse = |code: i16| {
+            metrics::ACK_FAILED.fetch_add(1, Ordering::Relaxed);
             let mut response = ShareAcknowledgeResponse::default();
             response.error_code = code;
             frame_of(version, header.correlation_id, &response)
@@ -1585,6 +1653,7 @@ impl Kafka {
                 self.share_release(&key, partitions).await;
             }
         }
+        self.share.count_sessions();
         frame_of(version, header.correlation_id, &response)
     }
 }
